@@ -1,0 +1,5 @@
+dist/
+design/
+*.fpk
+packaging/fnos/ICON*.PNG
+packaging/fnos/app/ui/images/*.png
