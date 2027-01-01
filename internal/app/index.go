@@ -30,6 +30,8 @@ button{touch-action:manipulation;-webkit-tap-highlight-color:transparent}.btn:ac
 .preview-cap{color:#d0d5dd;font-size:13px;text-align:center;overflow-wrap:anywhere;max-width:100%}
 .tag{font-size:12px;padding:2px 8px;border-radius:99px;white-space:nowrap}
 .direct{background:#e6f7ec;color:#12805c}.transcoded{background:#fff3e0;color:#b54708}.need-account{background:#eef1f6;color:#667085}.image{background:#e8f1fe;color:#1668dc}.folder{background:#e8f1fe;color:#1668dc}
+.startbar{display:flex;gap:8px 14px;flex-wrap:wrap;align-items:center;margin-bottom:14px;font-size:14px;color:#475467}
+.startbar .btn{font-weight:600}.startbar [role=status]{color:#1668dc;font-size:13px}
 .batchbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:12px}.batchbar .btn{flex:1 1 auto;padding:12px 10px}.tsel{width:26px;height:26px;flex:none;accent-color:#1668dc;cursor:pointer}.bar{height:8px;background:#eef1f6;border-radius:99px;overflow:hidden;margin-top:6px}.bar i{display:block;height:100%;background:#1668dc}
 .small{color:#7a8699;font-size:12px}.phint{color:#b54708;background:#fffaeb;border:1px solid #fedf89;border-radius:10px;padding:10px 12px;font-size:13px;margin-top:10px;display:none}.phint.show{display:block}.err{color:#d92d20;font-size:13px;white-space:pre-wrap}
 label{font-size:13px;color:#475467;display:block;margin:12px 0 6px}
@@ -60,7 +62,7 @@ function fmt(n){if(!n)return '0 B';const u=['B','KB','MB','GB','TB'];let i=0;whi
 function esc(s){return String(s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
 async function api(p,opt){const r=await fetch(BASE+p,opt);const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||('HTTP '+r.status));return d}
 function nav(){$('#nav').innerHTML=pages.map(p=>'<button class="'+(page===p[0]?'on':'')+'" onclick="go(\''+p[0]+'\')">'+p[1]+'</button>').join('')}
-function go(p){page=p;taskSig='';nav();render()}
+function go(p){page=p;taskSig='';startResult='';nav();render()}
 async function loadSettings(){settings=await api('api/settings')}
 async function render(){
  try{
@@ -186,12 +188,13 @@ async function startDl(){
   go('tasks');}
  catch(e){alert(e.message)}
 }
-let taskSig='';const taskSel=new Set();
+let taskSig='',startResult='',taskLoad=0,taskApplied=0;const taskSel=new Set();
+function canCancel(t){return t.status!=='completed'&&t.status!=='cancelled';}
 function taskButtons(t){
  let h='';
  if(t.status==='downloading'||t.status==='queued')h+='<button class="btn ghost" onclick="act(this,\''+t.id+'\',\'pause\')">暂停</button>';
  if(t.status==='paused'||t.status==='failed'||t.status==='cancelled')h+='<button class="btn ghost" onclick="act(this,\''+t.id+'\',\'retry\')">继续/重试</button>';
- if(t.status!=='completed')h+='<button class="btn red" onclick="act(this,\''+t.id+'\',\'cancel\')">取消</button>';
+ if(canCancel(t))h+='<button class="btn red" onclick="act(this,\''+t.id+'\',\'cancel\')">取消</button>';
  h+='<button class="btn ghost" onclick="act(this,\''+t.id+'\',\'delete\')">删除记录</button>';
  return h;
 }
@@ -202,7 +205,11 @@ function taskMeta(t){
  return {pct:pct,text:st+' · '+pct+'% · '+fmt(t.done)+' / '+fmt(t.size)+(t.speed?' · '+fmt(t.speed)+'/s'+eta:'')+(t.note?' · '+t.note:'')};
 }
 async function renderTasks(){
- const d=await api('api/tasks');tasks=d.tasks||[];
+ const view=page;
+ if(view!=='tasks'&&view!=='history')return;
+ const seq=++taskLoad,d=await api('api/tasks');
+ if(page!==view||seq<taskApplied)return;
+ taskApplied=seq;tasks=d.tasks||[];
  const list=page==='history'?tasks.filter(t=>t.status==='completed'):tasks;
  // 结构签名（任务集合+状态+错误）不变时只增量更新进度文本/进度条，
  // 不替换 DOM 节点，轮询不会吞掉手机点击
@@ -220,42 +227,58 @@ async function renderTasks(){
  }
  taskSig=sig;
  let h='<h1>'+(page==='history'?'历史记录':'下载任务')+'</h1><div class="hint">进行中优先 · 实时速度/剩余时间 · 断点续传 · 完成校验大小 · 重复自动去重</div>';
- if(page==='tasks')h+='<div class="batchbar"><button class="btn ghost" onclick="selFailed()">全选失败</button><button class="btn" id="batchRetry" onclick="batchAct(this,\'retry\')">批量重试失败</button><button class="btn red" id="batchCancel" onclick="batchAct(this,\'cancel\')">批量取消</button><button class="btn ghost" id="batchDelete" onclick="batchAct(this,\'delete\')">批量删除记录</button><span class="small" id="selCount"></span></div>';
+ if(page==='tasks'){
+  h+='<div class="startbar"><button class="btn" id="startAll" onclick="batchAct(this,\'startAll\')" aria-describedby="startCount">全部开始</button><span id="startCount"></span><span role="status" id="startResult"></span></div>';
+  h+='<div class="batchbar"><button class="btn ghost" onclick="selFailed()">全选失败</button><button class="btn ghost" id="batchRetry" onclick="batchAct(this,\'retry\')">批量重试失败</button><button class="btn red" id="batchCancel" onclick="batchAct(this,\'cancel\')">批量取消</button><button class="btn ghost" id="batchDelete" onclick="batchAct(this,\'delete\')">批量删除记录</button><span class="small" id="selCount"></span></div>';
+ }
  h+='<div class="card" id="taskList">';
  if(!list.length)h+='<div class="small">暂无任务</div>';
  for(const t of list){
   const m=taskMeta(t);
-  h+='<div class="item">'+(page==='tasks'?'<input type="checkbox" class="tsel" '+(taskSel.has(t.id)?'checked ':'')+'onchange="toggleSel(\''+t.id+'\',this.checked)">':'')+'<div class="grow"><div>'+esc(t.path)+(t.transcoded?' <span class="tag transcoded">转码版</span>':'')+'</div><div class="small" data-meta="'+t.id+'">'+m.text+'</div>'+(t.error?'<div class="err">'+esc(t.error)+'</div>':'')+'<div class="bar"><i data-bar="'+t.id+'" style="width:'+m.pct+'%"></i></div></div>'+taskButtons(t)+'</div>';
+  h+='<div class="item">'+(page==='tasks'?'<input type="checkbox" class="tsel" '+(taskSel.has(t.id)?'checked ':'')+'onchange="toggleSel(\''+t.id+'\',this.checked)">':'')+'<div class="grow"><div>'+esc(t.savedAs||t.path)+(t.transcoded?' <span class="tag transcoded">转码版</span>':'')+'</div><div class="small" data-meta="'+t.id+'">'+esc(m.text)+'</div>'+(t.error?'<div class="err">'+esc(t.error)+'</div>':'')+'<div class="bar"><i data-bar="'+t.id+'" style="width:'+m.pct+'%"></i></div></div>'+taskButtons(t)+'</div>';
  }
  h+='</div>';$('#main').innerHTML=h;updateBatchBar(list);
 }
 function toggleSel(id,on){on?taskSel.add(id):taskSel.delete(id);updateBatchBar(tasks);}
 function selFailed(){taskSel.clear();for(const t of tasks)if(t.status==='failed')taskSel.add(t.id);taskSig='';renderTasks();}
 function updateBatchBar(list){
+ const start=$('#startAll');
+ if(!start)return;
+ const paused=list.filter(t=>t.status==='paused').length;
  const failed=list.filter(t=>t.status==='failed').length;
- const sel=[...taskSel].filter(id=>list.some(t=>t.id===id)).length;
+ const selected=list.filter(t=>taskSel.has(t.id)),sel=selected.length;
+ const retries=sel?selected.filter(t=>t.status==='failed').length:failed;
+ const cancellable=selected.filter(canCancel).length;
+ start.textContent='全部开始 ('+(paused+failed)+')';
+ start.disabled=batchPending||!(paused+failed);
+ $('#startCount').textContent='已暂停 '+paused+' · 失败 '+failed+(sel&&paused+failed?' · 不受勾选限制':'');
+ $('#startResult').textContent=startResult;
  const r=$('#batchRetry'),c=$('#batchCancel'),d=$('#batchDelete'),n=$('#selCount');
- if(r){r.textContent='批量重试失败 ('+(sel?list.filter(t=>taskSel.has(t.id)&&t.status==='failed').length:failed)+')';r.disabled=!(sel?list.some(t=>taskSel.has(t.id)&&t.status==='failed'):failed);}
- if(c){c.textContent='批量取消'+(sel?' ('+sel+')':'');c.disabled=!sel;}
- if(d){d.textContent='批量删除记录'+(sel?' ('+sel+')':'');d.disabled=!sel;}
- if(n)n.textContent=sel?'已选 '+sel+' 个':'未选时重试全部失败';
+ r.textContent='批量重试失败 ('+retries+')';r.disabled=batchPending||!retries;
+ c.textContent='批量取消'+(sel?' ('+cancellable+')':'');c.disabled=batchPending||!cancellable;
+ d.textContent='批量删除记录'+(sel?' ('+sel+')':'');d.disabled=batchPending||!sel;
+ n.textContent=sel?'已选 '+sel+' 个':'未选时重试全部失败';
 }
 let batchPending=false;
 async function batchAct(btn,a){
  if(batchPending)return;
- let ids=[...taskSel];
- if(a==='retry'&&!ids.length)ids=tasks.filter(t=>t.status==='failed').map(t=>t.id);
- if(a==='retry')ids=ids.filter(id=>{const t=tasks.find(x=>x.id===id);return t&&t.status==='failed';});
- if(!ids.length){alert('请先勾选任务，或点全选失败');return;}
+ const all=a==='startAll',selected=tasks.filter(t=>taskSel.has(t.id));
+ let targets=selected;
+ if(a==='retry')targets=(selected.length?selected:tasks).filter(t=>t.status==='failed');
+ if(a==='cancel')targets=selected.filter(canCancel);
+ const ids=targets.map(t=>t.id);
+ if(!all&&!ids.length){alert('请先勾选任务，或点全选失败');return;}
  if(a==='delete'&&!confirm('删除选中的 '+ids.length+' 条记录？已下载文件不删。'))return;
  if(a==='cancel'&&!confirm('取消选中的 '+ids.length+' 个任务？断点保留。'))return;
- batchPending=true;const label=btn.textContent;btn.disabled=true;btn.textContent='处理中…';
- try{const d=await api('api/tasks/batch',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:a,ids})});
-  if(a!=='retry')ids.forEach(id=>taskSel.delete(id));
+ batchPending=true;startResult='';updateBatchBar(tasks);btn.textContent='处理中…';
+ try{const d=await api('api/tasks/batch',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(all?{action:a}:{action:a,ids})});
+  if(a==='delete'||a==='cancel')ids.forEach(id=>taskSel.delete(id));
+  const result=(all?'已加入队列 ':'已处理 ')+(d.count||0)+' 个'+(d.skipped?'，跳过重复 '+d.skipped+' 个'+(d.alreadyDone?'（其中 '+d.alreadyDone+' 个已下载完成）':'') :'');
+  if(all&&page==='tasks')startResult=result;
   taskSig='';await renderTasks();
-  alert('已处理 '+(d.count||0)+' 个'+(d.skipped?'，跳过重复 '+d.skipped+' 个'+(d.alreadyDone?'（其中 '+d.alreadyDone+' 个已下载完成，已标完成不重复下载）':'') :''));}
- catch(e){alert(e.message);btn.disabled=false;btn.textContent=label;}
- finally{batchPending=false;}
+  if(!all)alert(result);}
+ catch(e){alert(e.message);}
+ finally{batchPending=false;updateBatchBar(tasks);}
 }
 const actPending=new Set();
 async function act(btn,id,a){
@@ -263,7 +286,7 @@ async function act(btn,id,a){
  if(actPending.has(key))return; // 防重复提交
  actPending.add(key);
  if(btn){btn.disabled=true;btn.dataset.label=btn.textContent;btn.textContent='处理中…';}
- try{await api('api/tasks/'+id+'/'+a,{method:'POST'});taskSig='';await renderTasks();}
+ try{await api('api/tasks/'+id+'/'+a,{method:'POST'});taskSig='';startResult='';await renderTasks();}
  catch(e){alert(e.message);if(btn){btn.disabled=false;btn.textContent=btn.dataset.label||btn.textContent;}}
  finally{actPending.delete(key);}
 }

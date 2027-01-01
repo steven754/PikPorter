@@ -1,6 +1,7 @@
 from PIL import Image, ImageDraw
 import pathlib
 root=pathlib.Path(__file__).parent
+(root/"app/ui/images").mkdir(parents=True, exist_ok=True)
 for size,name in [(64,"icon_64.png"),(256,"icon_256.png")]:
     img=Image.new("RGBA",(size,size),(0,0,0,0)); d=ImageDraw.Draw(img)
     d.rounded_rectangle([0,0,size,size],radius=size//5,fill=(22,104,220,255))

@@ -52,13 +52,12 @@ fi
 
 # 内嵌前端 JS 语法检查：脚本写错会整页卡在加载中，必须在打包前拦下
 if command -v node >/dev/null 2>&1; then
-    python3 - "$ROOT/internal/app/index.go" <<'PYEOF'
+    python3 - "$ROOT/internal/app/index.go" <<'PYEOF' | node --check -
 import re, sys, pathlib
 html = pathlib.Path(sys.argv[1]).read_text()
 js = re.search(r'<script>(.*)</script>', html, re.S).group(1)
-pathlib.Path('/tmp/pikporter-index-check.js').write_text(js)
+print(js)
 PYEOF
-    node --check /tmp/pikporter-index-check.js
     echo "前端 JS 语法检查通过"
 else
     echo "警告：未找到 node，跳过前端 JS 语法检查" >&2
@@ -73,9 +72,9 @@ build_one() {
     echo "== 构建 $platform (linux/$goarch) =="
     mkdir -p "$stage"
     # 组装包目录（排除构建脚本本身）
-    cp "$PKG_DIR/manifest" "$PKG_DIR/ICON.PNG" "$PKG_DIR/ICON_256.PNG" "$stage/"
+    cp "$PKG_DIR/ICON.PNG" "$PKG_DIR/ICON_256.PNG" "$stage/"
     cp -r "$PKG_DIR/cmd" "$PKG_DIR/config" "$PKG_DIR/wizard" "$PKG_DIR/app" "$stage/"
-    sed -i -E "s/^platform[[:space:]]*=.*/platform              = $platform/" "$stage/manifest"
+    sed -E "s/^platform[[:space:]]*=.*/platform              = $platform/" "$PKG_DIR/manifest" > "$stage/manifest"
     chmod +x "$stage/cmd/"*
     # 交叉编译二进制放进 app/
     (cd "$ROOT" && CGO_ENABLED=0 GOOS=linux GOARCH="$goarch" "$GO" build -trimpath -ldflags='-s -w' -o "$stage/app/pikporter" ./cmd/pikporter)

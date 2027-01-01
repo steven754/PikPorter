@@ -16,11 +16,13 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -33,35 +35,41 @@ type Settings struct {
 }
 
 type Task struct {
-	ID         string `json:"id"`
-	Name       string `json:"name"`
-	Path       string `json:"path"` // 相对路径
-	Size       int64  `json:"size"`
-	Done       int64  `json:"done"`
-	Status     string `json:"status"` // queued/downloading/paused/completed/failed/cancelled
-	Error      string `json:"error,omitempty"`
-	Note       string `json:"note,omitempty"` // 下载中瞬时状态（无数据断开换直链重试等），前端显示在进度行
-	Speed      int64  `json:"speed"`
-	Transcoded bool   `json:"transcoded"`
-	ShareID    string `json:"-"`
-	FileID     string `json:"-"`
-	PassToken  string `json:"-"`
-	PassCode   string `json:"-"`
-	Source     string `json:"source"`
-	SaveDir    string `json:"saveDir"`
-	CreatedAt  int64  `json:"createdAt"`
-	FinishedAt int64  `json:"finishedAt,omitempty"`
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Path        string `json:"path"`                  // 相对路径
+	SavedAs     string `json:"savedAs,omitempty"`     // 目标已存在时实际保存的相对路径
+	PrivatePart bool   `json:"privatePart,omitempty"` // 同名不同文件独立保留断点
+	Size        int64  `json:"size"`
+	SourceSize  int64  `json:"sourceSize,omitempty"` // 分享中的原始大小，换链时不受转码进度影响
+	Done        int64  `json:"done"`
+	Status      string `json:"status"` // queued/downloading/paused/completed/failed/cancelled
+	Error       string `json:"error,omitempty"`
+	Note        string `json:"note,omitempty"` // 下载中瞬时状态（无数据断开换直链重试等），前端显示在进度行
+	Speed       int64  `json:"speed"`
+	Transcoded  bool   `json:"transcoded"`
+	ShareID     string `json:"-"`
+	FileID      string `json:"-"`
+	PassToken   string `json:"-"`
+	PassCode    string `json:"-"`
+	Source      string `json:"source"`
+	SaveDir     string `json:"saveDir"`
+	CreatedAt   int64  `json:"createdAt"`
+	FinishedAt  int64  `json:"finishedAt,omitempty"`
 }
 
 type App struct {
-	dataDir string
-	mu      sync.Mutex
-	set     Settings
-	tasks   []*Task
-	cancels map[string]context.CancelFunc
-	sem     chan struct{}
-	key     []byte
-	device  string
+	dataDir     string
+	mu          sync.Mutex
+	set         Settings
+	tasks       []*Task
+	cancels     map[string]context.CancelFunc
+	activePaths map[string]bool
+	workers     sync.WaitGroup
+	closing     bool
+	saveMu      sync.Mutex
+	key         []byte
+	device      string
 	// thumbRT 仅测试注入（缩略图代理的上游传输层），生产为 nil 走全局代理。
 	thumbRT http.RoundTripper
 }
@@ -70,7 +78,7 @@ func New(dataDir string) (*App, error) {
 	if err := os.MkdirAll(dataDir, 0755); err != nil {
 		return nil, err
 	}
-	a := &App{dataDir: dataDir, cancels: map[string]context.CancelFunc{}, sem: make(chan struct{}, 32),
+	a := &App{dataDir: dataDir, cancels: map[string]context.CancelFunc{},
 		set: Settings{Concurrency: 3}}
 	// secret key
 	kp := filepath.Join(dataDir, "secret.key")
@@ -81,8 +89,8 @@ func New(dataDir string) (*App, error) {
 		_, _ = rand.Read(a.key)
 		_ = os.WriteFile(kp, a.key, 0600)
 	}
-	if b, err := os.ReadFile(filepath.Join(dataDir, "settings.json")); err == nil {
-		_ = json.Unmarshal(b, &a.set)
+	if err := readJSONFile(filepath.Join(dataDir, "settings.json"), &a.set); err != nil {
+		return nil, err
 	}
 	if a.set.Concurrency < 1 || a.set.Concurrency > 16 {
 		a.set.Concurrency = 3
@@ -97,30 +105,63 @@ func New(dataDir string) (*App, error) {
 		a.device = md5hex(fmt.Sprint(time.Now().UnixNano()))
 		_ = os.WriteFile(filepath.Join(dataDir, "device.id"), []byte(a.device), 0600)
 	}
-	if b, err := os.ReadFile(filepath.Join(dataDir, "tasks.json")); err == nil {
-		var disk []taskDisk
-		if json.Unmarshal(b, &disk) == nil {
-			for _, d := range disk {
-				t := d.Task
-				t.ShareID, t.FileID, t.PassToken, t.PassCode = d.ShareID, d.FileID, d.PassToken, d.PassCode
-				a.tasks = append(a.tasks, &t)
-			}
+	var disk []taskDisk
+	if err := readJSONFile(filepath.Join(dataDir, "tasks.json"), &disk); err != nil {
+		return nil, err
+	}
+	for _, d := range disk {
+		t := d.Task
+		t.ShareID, t.FileID, t.PassToken, t.PassCode = d.ShareID, d.FileID, d.PassToken, d.PassCode
+		if t.Status == "downloading" || t.Status == "queued" {
+			t.Status = "paused"
 		}
-		for _, t := range a.tasks {
-			if t.Status == "downloading" || t.Status == "queued" {
-				t.Status = "paused"
-			}
-			t.Speed = 0
-		}
+		t.Speed, t.Note = 0, ""
+		a.tasks = append(a.tasks, &t)
 	}
 	return a, nil
 }
 
-func (a *App) Close() { a.saveTasks() }
+// 损坏或不可读时保留原文件，防止按空列表启动后覆盖用户记录。
+func readJSONFile(path string, dst any) error {
+	b, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(b, dst); err != nil {
+		return fmt.Errorf("读取 %s 失败，原文件已保留: %w", path, err)
+	}
+	return nil
+}
 
-func (a *App) saveSettings() {
-	b, _ := json.MarshalIndent(a.set, "", "  ")
-	_ = os.WriteFile(filepath.Join(a.dataDir, "settings.json"), b, 0600)
+func (a *App) settings() Settings {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.set
+}
+
+// 写完并关闭临时文件后再原子替换，避免重启时读到半份 JSON。
+func writeJSONFile(path string, v any) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".pikporter-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	enc := json.NewEncoder(f)
+	enc.SetIndent("", "  ")
+	err = enc.Encode(v)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
 }
 
 // taskDisk 任务落盘结构：ShareID/FileID/PassToken/PassCode 必须持久化，
@@ -135,15 +176,19 @@ type taskDisk struct {
 }
 
 func (a *App) saveTasks() {
+	// 先串行化保存，再取快照，防止旧快照后写覆盖新状态。
+	a.saveMu.Lock()
+	defer a.saveMu.Unlock()
 	a.mu.Lock()
 	disk := make([]taskDisk, 0, len(a.tasks))
 	for _, t := range a.tasks {
 		disk = append(disk, taskDisk{Task: *t, ShareID: t.ShareID, FileID: t.FileID,
 			PassToken: t.PassToken, PassCode: t.PassCode})
 	}
-	b, _ := json.MarshalIndent(disk, "", "  ")
 	a.mu.Unlock()
-	_ = os.WriteFile(filepath.Join(a.dataDir, "tasks.json"), b, 0600)
+	if err := writeJSONFile(filepath.Join(a.dataDir, "tasks.json"), disk); err != nil {
+		log.Printf("保存下载任务失败: %v", err)
+	}
 }
 
 func (a *App) encrypt(s string) string {
@@ -279,102 +324,20 @@ func (a *App) httpClient() *http.Client {
 	// Body 读取无进展由 downloadOnce 的看门狗处理，这里只管建连与响应头。
 	tr := &http.Transport{Proxy: nil,
 		DialContext:           (&net.Dialer{Timeout: 15 * time.Second}).DialContext,
+		IdleConnTimeout:       60 * time.Second,
 		TLSHandshakeTimeout:   15 * time.Second,
 		ResponseHeaderTimeout: 30 * time.Second,
 		ExpectContinueTimeout: 5 * time.Second,
 	}
-	if a.set.Proxy != "" {
-		if u, err := url.Parse(a.set.Proxy); err == nil {
+	if proxy := a.settings().Proxy; proxy != "" {
+		if u, err := url.Parse(proxy); err == nil {
 			switch u.Scheme {
-			case "http", "https":
+			case "http", "https", "socks5", "socks5h":
 				tr.Proxy = http.ProxyURL(u)
-			case "socks5", "socks5h":
-				tr.DialContext = socks5Dialer(u)
 			}
 		}
 	}
-	return &http.Client{Transport: tr, Timeout: 0}
-}
-
-func socks5Dialer(u *url.URL) func(ctx context.Context, network, addr string) (net.Conn, error) {
-	return func(ctx context.Context, network, addr string) (net.Conn, error) {
-		var d net.Dialer
-		conn, err := d.DialContext(ctx, "tcp", u.Host)
-		if err != nil {
-			return nil, err
-		}
-		user, pass := "", ""
-		if u.User != nil {
-			user = u.User.Username()
-			pass, _ = u.User.Password()
-		}
-		if user != "" {
-			_, err = conn.Write([]byte{5, 2, 0, 2})
-		} else {
-			_, err = conn.Write([]byte{5, 1, 0})
-		}
-		if err != nil {
-			conn.Close()
-			return nil, err
-		}
-		buf := make([]byte, 2)
-		if _, err = io.ReadFull(conn, buf); err != nil {
-			conn.Close()
-			return nil, err
-		}
-		if buf[1] == 2 {
-			_, err = conn.Write(append(append([]byte{1, byte(len(user))}, user...), append([]byte{byte(len(pass))}, pass...)...))
-			if err != nil {
-				conn.Close()
-				return nil, err
-			}
-			if _, err = io.ReadFull(conn, buf); err != nil || buf[1] != 0 {
-				conn.Close()
-				return nil, fmt.Errorf("socks5 认证失败")
-			}
-		}
-		host, portStr, err := net.SplitHostPort(addr)
-		if err != nil {
-			conn.Close()
-			return nil, err
-		}
-		port, _ := strconv.Atoi(portStr)
-		req := []byte{5, 1, 0}
-		if ip := net.ParseIP(host); ip != nil && ip.To4() != nil {
-			req = append(req, 1)
-			req = append(req, ip.To4()...)
-		} else {
-			req = append(req, 3, byte(len(host)))
-			req = append(req, host...)
-		}
-		req = append(req, byte(port>>8), byte(port))
-		if _, err = conn.Write(req); err != nil {
-			conn.Close()
-			return nil, err
-		}
-		head := make([]byte, 4)
-		if _, err = io.ReadFull(conn, head); err != nil {
-			conn.Close()
-			return nil, err
-		}
-		if head[1] != 0 {
-			conn.Close()
-			return nil, fmt.Errorf("socks5 连接失败 code=%d", head[1])
-		}
-		var skip int
-		switch head[3] {
-		case 1:
-			skip = 4
-		case 3:
-			l := make([]byte, 1)
-			_, _ = io.ReadFull(conn, l)
-			skip = int(l[0])
-		case 4:
-			skip = 16
-		}
-		_, _ = io.CopyN(io.Discard, conn, int64(skip+2))
-		return conn, nil
-	}
+	return &http.Client{Transport: tr}
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
@@ -428,7 +391,7 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = io.WriteString(w, indexHTML)
 	case path == "/api/settings" && r.Method == "GET":
-		s := a.set
+		s := a.settings()
 		roots := accessiblePaths()
 		rootStatus := make([]dirStatus, 0, len(roots))
 		for _, p := range roots {
@@ -475,12 +438,19 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) {
 			saveDir = norm
 		}
 		a.mu.Lock()
-		a.set.SaveDir, a.set.Concurrency, a.set.Proxy, a.set.Account = saveDir, in.Concurrency, in.Proxy, in.Account
+		next := a.set
+		next.SaveDir, next.Concurrency, next.Proxy, next.Account = saveDir, in.Concurrency, in.Proxy, in.Account
 		if in.Password != "" {
-			a.set.PasswordEnc = a.encrypt(in.Password)
+			next.PasswordEnc = a.encrypt(in.Password)
 		}
+		if err := writeJSONFile(filepath.Join(a.dataDir, "settings.json"), next); err != nil {
+			a.mu.Unlock()
+			writeErr(w, 500, fmt.Errorf("保存设置失败: %w", err))
+			return
+		}
+		a.set = next
 		a.mu.Unlock()
-		a.saveSettings()
+		a.schedule()
 		writeJSON(w, map[string]bool{"ok": true})
 	case path == "/api/dirs":
 		a.handleDirs(w, r)
@@ -490,8 +460,10 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) {
 		a.handleThumb(w, r)
 	case path == "/api/tasks" && r.Method == "GET":
 		a.mu.Lock()
-		tasks := make([]*Task, len(a.tasks))
-		copy(tasks, a.tasks)
+		tasks := make([]Task, len(a.tasks))
+		for i, t := range a.tasks {
+			tasks[i] = *t
+		}
 		a.mu.Unlock()
 		sort.SliceStable(tasks, func(i, j int) bool {
 			rank := func(s string) int {
@@ -518,7 +490,7 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) {
 		a.handleCreateTasks(w, r)
 	case path == "/api/tasks/batch" && r.Method == "POST":
 		a.handleBatchTasks(w, r)
-	case strings.HasPrefix(path, "/api/tasks/"):
+	case strings.HasPrefix(path, "/api/tasks/") && r.Method == "POST":
 		a.handleTaskAction(w, r, strings.TrimPrefix(path, "/api/tasks/"))
 	default:
 		http.NotFound(w, r)
@@ -837,9 +809,10 @@ func (a *App) handleParse(w http.ResponseWriter, r *http.Request) {
 	}
 	// 带提取码解析成功：回填同分享/同路径旧任务，旧任务批量重试即可用
 	backfilled := a.backfillPassCode(shareID, passCode, passToken, items)
+	cfg := a.settings()
 	writeJSON(w, map[string]any{"shareId": shareID, "passToken": passToken, "passCode": passCode, "items": items,
 		"backfilled": backfilled,
-		"hasAccount": a.set.Account != "" && a.set.PasswordEnc != ""})
+		"hasAccount": cfg.Account != "" && cfg.PasswordEnc != ""})
 }
 
 // backfillPassCode 解析带提取码的分享成功后，把提取码（及新 passToken）
@@ -865,7 +838,7 @@ func (a *App) backfillPassCode(shareID, passCode, passToken string, items []pars
 	n := 0
 	a.mu.Lock()
 	for _, t := range a.tasks {
-		if t.Status == "completed" || t.Status == "downloading" {
+		if t.Status == "completed" || t.Status == "downloading" || a.cancels[t.ID] != nil {
 			continue
 		}
 		sameShare := t.ShareID == shareID
@@ -880,7 +853,7 @@ func (a *App) backfillPassCode(shareID, passCode, passToken string, items []pars
 			}
 		}
 		item, pathMatch := byPath[t.Path]
-		if pathMatch && t.Size > 0 && item.Size > 0 && t.Size != item.Size {
+		if pathMatch && t.sourceSize() > 0 && item.Size > 0 && t.sourceSize() != item.Size {
 			pathMatch = false
 		}
 		if otherShare && !sameShare {
@@ -939,41 +912,41 @@ func taskTargetPath(saveDir, rel string) (string, bool) {
 	return target, true
 }
 
-func sameDownloadTarget(aSaveDir, aPath string, aSize int64, aTranscoded bool,
-	bSaveDir, bPath string, bSize int64, bTranscoded bool) bool {
-	at, ok1 := taskTargetPath(aSaveDir, aPath)
-	bt, ok2 := taskTargetPath(bSaveDir, bPath)
-	if !ok1 || !ok2 || at != bt {
-		return false
+// 每次批量操作只按目标路径建一次索引，避免逐个重试时反复扫描整个列表。
+// 条目引用原任务，因此同一批次内刚进入 queued 的任务也会参与后续去重。
+type targetIndex map[string][]*Task
+
+func (a *App) targetsLocked() targetIndex {
+	idx := make(targetIndex, len(a.tasks))
+	for _, t := range a.tasks {
+		idx.add(t)
 	}
-	if aSize > 0 && bSize > 0 && aSize == bSize {
-		return true
-	}
-	// 转码版实际大小与原画不同：同目标+任一转码视为同一文件
-	return aTranscoded || bTranscoded
+	return idx
 }
 
-// findDuplicateLocked 找同目标同大小的已有任务（调用方持 a.mu）。
-// statuses 为空表示不限状态。excludeID 排除自身。
-func (a *App) findDuplicateLocked(excludeID, saveDir, path string, size int64, transcoded bool, statuses ...string) *Task {
-	for _, x := range a.tasks {
-		if x.ID == excludeID {
+func (idx targetIndex) add(t *Task) {
+	if path, ok := taskTargetPath(t.SaveDir, t.Path); ok {
+		idx[path] = append(idx[path], t)
+	}
+}
+
+func (idx targetIndex) duplicate(t *Task, statuses ...string) *Task {
+	target, ok := taskTargetPath(t.SaveDir, t.Path)
+	if !ok {
+		return nil
+	}
+	for _, x := range idx[target] {
+		if x == t || !slices.Contains(statuses, x.Status) {
 			continue
 		}
-		if len(statuses) > 0 {
-			ok := false
-			for _, st := range statuses {
-				if x.Status == st {
-					ok = true
-				}
-			}
-			if !ok {
-				continue
-			}
+		if !sameFileSize(t, x) {
+			continue
 		}
-		if sameDownloadTarget(saveDir, path, size, transcoded, x.SaveDir, x.Path, x.Size, x.Transcoded) {
-			return x
+		// 文件被移走或截断后，历史记录不应阻止重新下载。
+		if x.Status == "completed" && !completeFileOnDisk(x.SaveDir, x.savedPath(), x.Size) {
+			continue
 		}
+		return x
 	}
 	return nil
 }
@@ -988,7 +961,7 @@ func completeFileOnDisk(saveDir, path string, size int64) bool {
 		return false
 	}
 	fi, err := os.Stat(target)
-	return err == nil && !fi.IsDir() && fi.Size() == size
+	return err == nil && fi.Mode().IsRegular() && fi.Size() == size
 }
 
 func markTaskCompletedLocked(t *Task) {
@@ -1007,20 +980,21 @@ func markTaskCompletedLocked(t *Task) {
 // dedupOnRetryLocked 重试前去重（调用方持 a.mu）：与已完成任务重复、
 // 或目标文件已存在大小一致 → 标完成返回 "completed"；与下载中/排队
 // 任务重复 → 不重下返回 "skipped"；否则返回 "" 可正常重试。
-func (a *App) dedupOnRetryLocked(t *Task) string {
-	if dup := a.findDuplicateLocked(t.ID, t.SaveDir, t.Path, t.Size, t.Transcoded, "completed"); dup != nil {
+func (idx targetIndex) dedupOnRetryLocked(t *Task) string {
+	if dup := idx.duplicate(t, "completed"); dup != nil {
+		t.SavedAs = dup.SavedAs
 		if dup.Size > 0 && (t.Transcoded || dup.Transcoded) {
 			// 转码版以已完成实际大小为准，进度显示 100%
-			t.Size = dup.Size
+			t.Size, t.Transcoded = dup.Size, dup.Transcoded
 		}
 		markTaskCompletedLocked(t)
 		return "completed"
 	}
-	if completeFileOnDisk(t.SaveDir, t.Path, t.Size) {
+	if completeFileOnDisk(t.SaveDir, t.savedPath(), t.Size) {
 		markTaskCompletedLocked(t)
 		return "completed"
 	}
-	if dup := a.findDuplicateLocked(t.ID, t.SaveDir, t.Path, t.Size, t.Transcoded, "downloading", "queued"); dup != nil {
+	if dup := idx.duplicate(t, "downloading", "queued"); dup != nil {
 		return "skipped"
 	}
 	return ""
@@ -1044,7 +1018,7 @@ func (a *App) handleCreateTasks(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err)
 		return
 	}
-	saveDir, err := a.checkSaveDir(a.set.SaveDir)
+	saveDir, err := a.checkSaveDir(a.settings().SaveDir)
 	if err != nil {
 		writeErr(w, 400, err)
 		return
@@ -1054,26 +1028,24 @@ func (a *App) handleCreateTasks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	created, skipped, alreadyDone := 0, 0, 0
-	var toRun []*Task
 	a.mu.Lock()
+	idx := a.targetsLocked()
+	var added []*Task
 	for _, it := range in.Items {
 		transcoded := it.Status == "transcoded" || it.Status == "image"
-		// 去重：同保存路径+大小已有下载中/排队/已暂停/已完成任务，不重复建
-		//（含本次请求内先建的任务，a.tasks 已包含它们）
-		if dup := a.findDuplicateLocked("", saveDir, it.Path, it.Size, transcoded,
-			"downloading", "queued", "paused", "completed"); dup != nil {
+		t := &Task{
+			ID:   md5hex(in.ShareID + it.ID + fmt.Sprint(time.Now().UnixNano()))[:16],
+			Name: it.Name, Path: it.Path, Size: it.Size, SourceSize: it.Size, Status: "queued",
+			ShareID: in.ShareID, FileID: it.ID, PassToken: in.PassToken, PassCode: in.PassCode,
+			Source: in.Source, SaveDir: saveDir, CreatedAt: time.Now().Unix(),
+			Transcoded: transcoded,
+		}
+		if dup := idx.duplicate(t, "downloading", "queued", "paused", "completed"); dup != nil {
 			skipped++
 			if dup.Status == "completed" {
 				alreadyDone++
 			}
 			continue
-		}
-		t := &Task{
-			ID:   md5hex(in.ShareID + it.ID + fmt.Sprint(time.Now().UnixNano()))[:16],
-			Name: it.Name, Path: it.Path, Size: it.Size, Status: "queued",
-			ShareID: in.ShareID, FileID: it.ID, PassToken: in.PassToken, PassCode: in.PassCode,
-			Source: in.Source, SaveDir: saveDir, CreatedAt: time.Now().Unix(),
-			Transcoded: transcoded,
 		}
 		// 已完成文件存在且大小一致：直接标完成，不重下
 		if completeFileOnDisk(saveDir, it.Path, it.Size) {
@@ -1081,48 +1053,53 @@ func (a *App) handleCreateTasks(w http.ResponseWriter, r *http.Request) {
 			skipped++
 			alreadyDone++
 		} else {
+			idx.isolatePart(t)
 			created++
-			toRun = append(toRun, t)
 		}
-		a.tasks = append([]*Task{t}, a.tasks...)
+		added = append(added, t)
+		idx.add(t)
 	}
+	slices.Reverse(added)
+	a.tasks = append(added, a.tasks...)
 	a.mu.Unlock()
 	a.saveTasks()
-	for _, t := range toRun {
-		go a.runTask(t)
+	if created > 0 {
+		a.schedule()
 	}
 	writeJSON(w, map[string]any{"ok": true, "count": created, "skipped": skipped, "alreadyDone": alreadyDone})
 }
 
-// handleBatchTasks 批量管理：{action:"retry"|"cancel"|"delete", ids:[...]}
-// retry 只重试 failed/paused/cancelled，cancel 跳过 completed，返回实际处理数。
+// startAll 按请求到达时的状态选择所有暂停和失败任务，与界面勾选无关。
+// 其他批量操作仍需显式指定 ids，避免空选择触发取消或删除。
 func (a *App) handleBatchTasks(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Action string   `json:"action"`
 		IDs    []string `json:"ids"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.IDs) == 0 {
-		writeErr(w, 400, fmt.Errorf("请选择任务"))
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, 400, err)
 		return
 	}
-	if req.Action != "retry" && req.Action != "cancel" && req.Action != "delete" {
+	all := req.Action == "startAll"
+	if !all && req.Action != "retry" && req.Action != "cancel" && req.Action != "delete" {
 		writeErr(w, 400, fmt.Errorf("未知操作"))
 		return
 	}
-	want := map[string]bool{}
+	if !all && len(req.IDs) == 0 {
+		writeErr(w, 400, fmt.Errorf("请选择任务"))
+		return
+	}
+	want := make(map[string]bool, len(req.IDs))
 	for _, id := range req.IDs {
 		want[id] = true
 	}
 	n, skipped, alreadyDone := 0, 0, 0
-	var retry []*Task
 	a.mu.Lock()
 	if req.Action == "delete" {
 		kept := make([]*Task, 0, len(a.tasks))
 		for _, t := range a.tasks {
 			if want[t.ID] {
-				if cancel, ok := a.cancels[t.ID]; ok {
-					cancel()
-				}
+				a.stopLocked(t, "cancelled")
 				n++
 				continue
 			}
@@ -1130,43 +1107,46 @@ func (a *App) handleBatchTasks(w http.ResponseWriter, r *http.Request) {
 		}
 		a.tasks = kept
 	} else {
+		var idx targetIndex
+		if all || req.Action == "retry" {
+			idx = a.targetsLocked()
+		}
 		for _, t := range a.tasks {
-			if !want[t.ID] {
+			if all {
+				if t.Status != "paused" && t.Status != "failed" {
+					continue
+				}
+			} else if !want[t.ID] {
 				continue
 			}
 			switch req.Action {
-			case "retry":
-				if t.Status == "failed" || t.Status == "paused" || t.Status == "cancelled" {
-					// 去重：与已完成重复/文件已存在 → 标完成不重下；
-					// 与下载中/排队重复 → 跳过不重下
-					switch a.dedupOnRetryLocked(t) {
-					case "completed":
-						alreadyDone++
-						skipped++
-					case "skipped":
-						skipped++
-					default:
-						t.Status = "queued"
-						t.Error = ""
-						retry = append(retry, t)
-						n++
-					}
+			case "retry", "startAll":
+				if t.Status != "failed" && t.Status != "paused" && t.Status != "cancelled" {
+					continue
+				}
+				switch a.retryLocked(t, idx) {
+				case "completed":
+					alreadyDone++
+					skipped++
+				case "skipped":
+					skipped++
+				default:
+					n++
 				}
 			case "cancel":
 				if t.Status != "completed" && t.Status != "cancelled" {
-					if cancel, ok := a.cancels[t.ID]; ok {
-						cancel()
-					}
-					t.Status = "cancelled"
+					a.stopLocked(t, "cancelled")
 					n++
 				}
 			}
 		}
 	}
 	a.mu.Unlock()
-	a.saveTasks()
-	for _, t := range retry {
-		go a.runTask(t)
+	if n+alreadyDone > 0 {
+		a.saveTasks()
+	}
+	if n > 0 && (all || req.Action == "retry") {
+		a.schedule()
 	}
 	writeJSON(w, map[string]any{"ok": true, "count": n, "skipped": skipped, "alreadyDone": alreadyDone})
 }
@@ -1180,65 +1160,45 @@ func (a *App) handleTaskAction(w http.ResponseWriter, r *http.Request, rest stri
 	id, action := parts[0], parts[1]
 	a.mu.Lock()
 	var t *Task
-	for _, x := range a.tasks {
+	var index int
+	for i, x := range a.tasks {
 		if x.ID == id {
 			t = x
+			index = i
+			break
 		}
 	}
-	a.mu.Unlock()
 	if t == nil {
+		a.mu.Unlock()
 		writeErr(w, 404, fmt.Errorf("任务不存在"))
 		return
 	}
+	dedup := ""
 	switch action {
 	case "pause":
-		a.mu.Lock()
-		if cancel, ok := a.cancels[id]; ok {
-			cancel()
+		if t.Status == "downloading" || t.Status == "queued" {
+			a.stopLocked(t, "paused")
 		}
-		t.Status = "paused"
-		a.mu.Unlock()
 	case "cancel":
-		a.mu.Lock()
-		if cancel, ok := a.cancels[id]; ok {
-			cancel()
-		}
-		t.Status = "cancelled"
-		a.mu.Unlock()
-	case "retry", "start":
-		a.mu.Lock()
-		dedup := ""
 		if t.Status != "completed" {
-			dedup = a.dedupOnRetryLocked(t)
+			a.stopLocked(t, "cancelled")
 		}
-		if dedup == "" {
-			t.Status = "queued"
-			t.Error = ""
-		}
-		a.mu.Unlock()
-		if dedup == "" {
-			go a.runTask(t)
-		}
-		a.saveTasks()
-		writeJSON(w, map[string]any{"ok": true, "dedup": dedup})
-		return
+	case "retry", "start":
+		dedup = a.retryLocked(t, a.targetsLocked())
 	case "delete":
-		a.mu.Lock()
-		if cancel, ok := a.cancels[id]; ok {
-			cancel()
-		}
-		for i, x := range a.tasks {
-			if x.ID == id {
-				a.tasks = append(a.tasks[:i], a.tasks[i+1:]...)
-			}
-		}
-		a.mu.Unlock()
+		a.stopLocked(t, "cancelled")
+		a.tasks = append(a.tasks[:index], a.tasks[index+1:]...)
 	default:
+		a.mu.Unlock()
 		writeErr(w, 400, fmt.Errorf("未知操作"))
 		return
 	}
+	a.mu.Unlock()
 	a.saveTasks()
-	writeJSON(w, map[string]bool{"ok": true})
+	if (action == "retry" || action == "start") && dedup == "" {
+		a.schedule()
+	}
+	writeJSON(w, map[string]any{"ok": true, "dedup": dedup})
 }
 
 func safeJoin(base, rel string) (string, error) {
@@ -1292,7 +1252,7 @@ func (a *App) recoverTaskIDs(ctx context.Context, c *pikClient, t *Task) error {
 				if err := walk(f.ID, p, depth+1); err != nil {
 					return err
 				}
-			} else if p == t.Path && (t.Size == 0 || f.sizeInt() == t.Size) {
+			} else if p == t.Path && (t.sourceSize() == 0 || f.sizeInt() == t.sourceSize()) {
 				found = f
 				return nil
 			}
@@ -1307,126 +1267,48 @@ func (a *App) recoverTaskIDs(ctx context.Context, c *pikClient, t *Task) error {
 	}
 	a.mu.Lock()
 	t.ShareID, t.FileID, t.PassToken, t.PassCode = shareID, found.ID, passToken, passCode
+	t.SourceSize = found.sizeInt()
 	a.mu.Unlock()
 	return nil
 }
 
-func (a *App) runTask(t *Task) {
-	// 并发控制：按设置动态占用
-	for {
-		a.mu.Lock()
-		running := 0
-		for _, x := range a.tasks {
-			if x.Status == "downloading" {
-				running++
-			}
-		}
-		limit := a.set.Concurrency
-		// 同目标已有任务在下：等它结束，避免两个任务写同一 .part；
-		// 它完成后下方去重守卫会把本任务标完成，不重下
-		dupDownloading := a.findDuplicateLocked(t.ID, t.SaveDir, t.Path, t.Size, t.Transcoded, "downloading") != nil
-		a.mu.Unlock()
-		if running < limit && !dupDownloading {
-			break
-		}
-		a.mu.Lock()
-		st := t.Status
-		a.mu.Unlock()
-		if st != "queued" {
-			return
-		}
-		time.Sleep(500 * time.Millisecond)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	a.mu.Lock()
-	if t.Status != "queued" {
-		a.mu.Unlock()
-		cancel()
-		return
-	}
-	// 去重守卫：排队期间同目标已被下完/文件已存在大小一致 → 直接标完成
-	if a.dedupOnRetryLocked(t) == "completed" {
-		a.mu.Unlock()
-		cancel()
-		a.saveTasks()
-		return
-	}
-	t.Status = "downloading"
-	t.Error = ""
-	a.cancels[t.ID] = cancel
-	a.mu.Unlock()
-	defer func() {
-		cancel()
-		a.mu.Lock()
-		delete(a.cancels, t.ID)
-		t.Speed = 0
-		a.mu.Unlock()
-		a.saveTasks()
-	}()
-
-	c := newPikClient(a.httpClient(), a.device)
+func (a *App) transfer(ctx context.Context, t *Task) error {
+	cfg := a.settings()
+	client := a.httpClient()
+	client.Timeout = 90 * time.Second // 只限制分享接口，下载流另有无进度监控。
+	defer client.CloseIdleConnections()
+	c := newPikClient(client, a.device)
 	if t.ShareID == "" || t.FileID == "" {
-		// 旧版本任务未落盘 share/file ID：按原分享链接重新解析找回
-		if rerr := a.recoverTaskIDs(ctx, c, t); rerr != nil {
-			a.fail(t, rerr)
-			return
+		if err := a.recoverTaskIDs(ctx, c, t); err != nil {
+			return err
 		}
 		a.saveTasks()
 	}
-	link, transcoded, err := c.resolveLink(ctx, t.ShareID, t.FileID, t.PassToken, t.Size)
-	if err != nil {
-		// 可选账号兜底
-		if a.set.Account != "" && a.set.PasswordEnc != "" {
-			if lerr := c.login(ctx, a.set.Account, a.decrypt(a.set.PasswordEnc)); lerr == nil {
-				link, err = c.restoreLink(ctx, t.ShareID, t.FileID, t.PassToken)
-				transcoded = false
-			} else {
-				err = fmt.Errorf("%v；账号兜底登录失败: %v", err, lerr)
-			}
+	resolve := func() (string, bool, error) {
+		if err := ctx.Err(); err != nil {
+			return "", false, err
 		}
+		link, tr, err := c.resolveLink(ctx, t.ShareID, t.FileID, t.PassToken, t.sourceSize())
+		if err != nil && ctx.Err() == nil && cfg.Account != "" && cfg.PasswordEnc != "" {
+			if lerr := c.login(ctx, cfg.Account, a.decrypt(cfg.PasswordEnc)); lerr != nil {
+				return "", false, fmt.Errorf("%v；账号兜底登录失败: %v", err, lerr)
+			}
+			link, err = c.restoreLink(ctx, t.ShareID, t.FileID, t.PassToken)
+			tr = false
+		}
+		return link, tr, err
 	}
+	link, tr, err := resolve()
 	if err != nil {
 		if t.PassCode == "" && strings.Contains(err.Error(), "提取码") {
-			err = fmt.Errorf("旧任务未保存提取码，无法自动恢复：请到「链接解析」页重新粘贴带提取码的分享链接，解析后重新勾选下载（已下载断点文件保留）")
+			return fmt.Errorf("旧任务未保存提取码，请重新解析带提取码的链接后重试，已保留下载断点")
 		}
-		a.fail(t, err)
-		return
+		return err
 	}
-	a.mu.Lock()
-	t.Transcoded = transcoded
-	a.mu.Unlock()
-	resolve := func() (string, bool, error) {
-		l, tr, e := c.resolveLink(ctx, t.ShareID, t.FileID, t.PassToken, t.Size)
-		if e != nil && a.set.Account != "" && a.set.PasswordEnc != "" {
-			if lerr := c.login(ctx, a.set.Account, a.decrypt(a.set.PasswordEnc)); lerr == nil {
-				l, e = c.restoreLink(ctx, t.ShareID, t.FileID, t.PassToken)
-				tr = false
-			}
-		}
-		return l, tr, e
+	if err := a.selectVariant(t, tr); err != nil {
+		return err
 	}
-	if err := a.download(ctx, t, link, resolve); err != nil {
-		a.mu.Lock()
-		st := t.Status
-		a.mu.Unlock()
-		if st == "paused" || st == "cancelled" {
-			return
-		}
-		a.fail(t, err)
-		return
-	}
-	a.mu.Lock()
-	t.Status = "completed"
-	t.FinishedAt = time.Now().Unix()
-	a.mu.Unlock()
-}
-
-func (a *App) fail(t *Task, err error) {
-	a.mu.Lock()
-	t.Status = "failed"
-	t.Note = ""
-	t.Error = err.Error()
-	a.mu.Unlock()
+	return a.download(ctx, t, link, resolve)
 }
 
 type linkResolver func() (string, bool, error)
@@ -1445,11 +1327,15 @@ func (a *App) download(ctx context.Context, t *Task, link string, resolvers ...l
 			a.setNote(t, "")
 			return nil
 		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		var re *rangeError
 		var se *stallError
 		isRange := errors.As(err, &re)
 		isStall := errors.As(err, &se)
-		if (!isRange && !isStall) || attempt >= 3 {
+		interrupted := errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET)
+		if (!isRange && !isStall && !interrupted) || attempt >= 3 || (resolve == nil && !(isRange && re.restart)) {
 			a.setNote(t, "")
 			if isStall && attempt >= 3 {
 				return fmt.Errorf("下载连接反复无数据（已自动换直链重试 3 轮仍无进展，断点保留）：%v", se.cause)
@@ -1463,7 +1349,9 @@ func (a *App) download(ctx context.Context, t *Task, link string, resolvers ...l
 			}
 		}
 		reason := "直链失效"
-		if isStall {
+		if interrupted {
+			reason = "下载连接中断"
+		} else if isStall {
 			reason = fmt.Sprintf("连接 %s 无数据已断开", stallTimeout)
 		} else if isRange {
 			reason = fmt.Sprintf("直链失效（HTTP %d）", re.code)
@@ -1477,11 +1365,7 @@ func (a *App) download(ctx context.Context, t *Task, link string, resolvers ...l
 		case <-time.After(retryBackoff * time.Duration(attempt+1)):
 		}
 		if resolve == nil {
-			if isRange && re.restart {
-				continue
-			}
-			a.setNote(t, "")
-			return err
+			continue
 		}
 		nl, tr, rerr := resolve()
 		if rerr != nil {
@@ -1489,9 +1373,9 @@ func (a *App) download(ctx context.Context, t *Task, link string, resolvers ...l
 			return fmt.Errorf("%s且重新解析失败：%v", reason, rerr)
 		}
 		link = nl
-		a.mu.Lock()
-		t.Transcoded = tr
-		a.mu.Unlock()
+		if err := a.selectVariant(t, tr); err != nil {
+			return err
+		}
 	}
 }
 
@@ -1533,12 +1417,9 @@ func (a *App) backupPart(t *Task) error {
 	if err != nil {
 		return err
 	}
-	part := target + ".part"
-	if _, err := os.Stat(part); err != nil {
-		return nil
-	}
-	bak := fmt.Sprintf("%s.bak-%d", part, time.Now().Unix())
-	if err := os.Rename(part, bak); err != nil {
+	part := t.partPath(target)
+	bak := fmt.Sprintf("%s.bak-%d", part, time.Now().UnixNano())
+	if err := os.Rename(part, bak); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("备份断点失败：%v", err)
 	}
 	a.mu.Lock()
@@ -1565,13 +1446,13 @@ func (a *App) downloadOnce(ctx context.Context, t *Task, link string, refreshed 
 		return fmt.Errorf("无法创建下载目录 %s：%v（请确认授权为读写且授权后已重启应用）", filepath.Dir(target), err)
 	}
 	// 已存在完整文件则跳过（转码版大小未知时只认原画大小）
-	if fi, err := os.Stat(target); err == nil && t.Size > 0 && fi.Size() == t.Size {
+	if completeFileOnDisk(saveDir, t.savedPath(), t.Size) {
 		a.mu.Lock()
 		t.Done = t.Size
 		a.mu.Unlock()
 		return nil
 	}
-	part := target + ".part"
+	part := t.partPath(target)
 	var offset int64
 	if fi, err := os.Stat(part); err == nil {
 		offset = fi.Size()
@@ -1584,10 +1465,11 @@ func (a *App) downloadOnce(ctx context.Context, t *Task, link string, refreshed 
 	var lastProgress atomic.Int64
 	lastProgress.Store(time.Now().UnixNano())
 	var stalled atomic.Bool
+	timeout := stallTimeout
 	watchDone := make(chan struct{})
 	defer close(watchDone)
 	go func() {
-		tick := stallTimeout / 4
+		tick := timeout / 4
 		if tick > 5*time.Second {
 			tick = 5 * time.Second
 		}
@@ -1601,7 +1483,7 @@ func (a *App) downloadOnce(ctx context.Context, t *Task, link string, refreshed 
 			case <-watchDone:
 				return
 			case now := <-tk.C:
-				if now.Sub(time.Unix(0, lastProgress.Load())) >= stallTimeout {
+				if now.Sub(time.Unix(0, lastProgress.Load())) >= timeout {
 					stalled.Store(true)
 					reqCancel()
 					return
@@ -1625,61 +1507,45 @@ func (a *App) downloadOnce(ctx context.Context, t *Task, link string, refreshed 
 	}
 	req.Header.Set("User-Agent", browserUA)
 	req.Header.Set("Referer", "https://mypikpak.com/")
+	req.Header.Set("Accept-Encoding", "identity")
 	if offset > 0 {
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
 	}
-	resp, err := a.httpClient().Do(req)
+	client := a.httpClient()
+	defer client.CloseIdleConnections()
+	resp, err := client.Do(req)
 	if err != nil {
 		return stallErr(err)
 	}
 	defer resp.Body.Close()
 	lastProgress.Store(time.Now().UnixNano())
 	if resp.StatusCode == 416 || resp.StatusCode == 403 || resp.StatusCode == 410 {
-		// 断点已达完整大小：直接完成校验
-		if offset > 0 && !t.Transcoded && t.Size > 0 && offset == t.Size {
-			return a.finalizePart(t, target, part, offset)
+		// 403/410 只能说明直链不可用，不能当作丢弃断点的依据。
+		expected := t.expectedSize()
+		if resp.StatusCode == 416 && offset > 0 && offset == expected {
+			if cr := resp.Header.Get("Content-Range"); cr == "" || cr == fmt.Sprintf("bytes */%d", offset) {
+				return a.finalizePart(t, target, part, offset, expected)
+			}
 		}
-		// 断点超过文件大小或已刷新过仍被拒：备份后重下；否则先换新直链同断点续
-		restart := refreshed || (t.Size > 0 && offset > t.Size)
+		restart := resp.StatusCode == 416 && offset > 0 && (refreshed || (expected > 0 && offset > expected))
 		return &rangeError{code: resp.StatusCode, restart: restart,
 			msg: fmt.Sprintf("下载直链 HTTP %d（已自动重新解析续传仍失败）", resp.StatusCode)}
 	}
 	if resp.StatusCode != 200 && resp.StatusCode != 206 {
 		return fmt.Errorf("下载直链 HTTP %d（链接可能过期，请重试）", resp.StatusCode)
 	}
-	if offset > 0 && resp.StatusCode == 200 {
-		// 服务器不支持 Range：不能直接截断覆盖，备份断点后安全重下
-		return &rangeError{code: 200, restart: true, msg: "服务器不支持断点续传，已备份断点重新下载"}
+	total, limit, err := downloadBounds(t, resp, offset)
+	if err != nil {
+		return err
 	}
-	// 实际直链大小为准：转码版/原画切换时总大小与解析时原画大小不同，
-	// 以 Content-Range total / Content-Length 更新任务期望大小，
-	// 完整性校验用实际大小，不再把下完的转码版误报不完整。
-	var actualTotal int64
-	if resp.StatusCode == 206 {
-		cr := resp.Header.Get("Content-Range") // bytes start-end/total
-		var start, end, total int64
-		if n, _ := fmt.Sscanf(cr, "bytes %d-%d/%d", &start, &end, &total); n == 3 {
-			if start != offset {
-				return &rangeError{code: 206, restart: true,
-					msg: fmt.Sprintf("续传范围不一致（Content-Range %s，断点 %d），已备份断点重新下载", cr, offset)}
-			}
-			actualTotal = total
-		} else if resp.ContentLength > 0 {
-			actualTotal = offset + resp.ContentLength
-		}
-	} else if resp.ContentLength > 0 {
-		actualTotal = resp.ContentLength
-	}
-	if actualTotal > 0 {
-		if offset > actualTotal {
-			return &rangeError{code: 416, restart: true, msg: "断点超过实际文件大小，已备份断点重新下载"}
-		}
+	if total > 0 && total != t.Size {
 		a.mu.Lock()
-		if t.Size != actualTotal {
-			t.Size = actualTotal
-		}
+		t.Size = total
 		a.mu.Unlock()
 		a.saveTasks()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	flag := os.O_CREATE | os.O_WRONLY
 	if offset > 0 {
@@ -1701,6 +1567,10 @@ func (a *App) downloadOnce(ctx context.Context, t *Task, link string, refreshed 
 		n, rerr := resp.Body.Read(buf)
 		if n > 0 {
 			lastProgress.Store(time.Now().UnixNano())
+			if limit > 0 && int64(n) > limit-done {
+				f.Close()
+				return fmt.Errorf("下载数据超过声明范围，已保留断点")
+			}
 			if _, werr := f.Write(buf[:n]); werr != nil {
 				f.Close()
 				return werr
@@ -1735,30 +1605,60 @@ func (a *App) downloadOnce(ctx context.Context, t *Task, link string, refreshed 
 	if err := f.Close(); err != nil {
 		return err
 	}
-	a.mu.Lock()
-	t.Done = done
-	a.mu.Unlock()
-	return a.finalizePart(t, target, part, done)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if limit > 0 && done != limit {
+		return fmt.Errorf("下载数据不足（已下 %d / 本段应到 %d 字节）: %w", done, limit, io.ErrUnexpectedEOF)
+	}
+	return a.finalizePart(t, target, part, done, total)
 }
 
-func (a *App) finalizePart(t *Task, target, part string, done int64) error {
-	if !t.Transcoded && t.Size > 0 && done != t.Size {
-		return fmt.Errorf("文件不完整：已下 %d / 实际直链应 %d 字节（可重试续传）", done, t.Size)
+func (a *App) finalizePart(t *Task, target, part string, done, expected int64) error {
+	if expected > 0 && done != expected {
+		return fmt.Errorf("文件不完整：已下 %d / 预期 %d 字节（可重试续传）: %w", done, expected, io.ErrUnexpectedEOF)
 	}
 	if done == 0 {
 		return fmt.Errorf("下载为空")
 	}
-	a.mu.Lock()
-	t.Done = done
-	a.mu.Unlock()
-	final := target
-	if fi, err := os.Stat(final); err == nil {
-		if fi.Size() == done {
-			// 目标文件已存在且大小一致：去重，删断点不生成副本
-			return os.Remove(part)
-		}
-		ext := filepath.Ext(final)
-		final = strings.TrimSuffix(final, ext) + " (" + t.ID[:6] + ")" + ext
+	fi, err := os.Stat(part)
+	if err != nil {
+		return err
 	}
-	return os.Rename(part, final)
+	if !fi.Mode().IsRegular() || fi.Size() != done {
+		return fmt.Errorf("下载断点已变化，文件大小与进度不符")
+	}
+	final := target
+	for i := 0; ; i++ {
+		fi, err := os.Lstat(final)
+		if errors.Is(err, os.ErrNotExist) {
+			if err := os.Rename(part, final); err != nil {
+				return err
+			}
+			break
+		}
+		if err != nil {
+			return err
+		}
+		if fi.Mode().IsRegular() && fi.Size() == done {
+			if err := os.Remove(part); err != nil {
+				return err
+			}
+			break
+		}
+		// 同名不同大小时保留已有文件，包括旧版生成的副本。
+		ext := filepath.Ext(target)
+		tag := t.ID[:min(6, len(t.ID))]
+		if i > 0 {
+			tag += fmt.Sprintf("-%d", i)
+		}
+		final = strings.TrimSuffix(target, ext) + " (" + tag + ")" + ext
+	}
+	a.mu.Lock()
+	t.Done, t.Size, t.SavedAs = done, done, ""
+	if final != target {
+		t.SavedAs = filepath.Join(filepath.Dir(t.Path), filepath.Base(final))
+	}
+	a.mu.Unlock()
+	return nil
 }

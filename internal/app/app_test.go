@@ -153,6 +153,7 @@ func TestDownloadResumeAndVerify(t *testing.T) {
 			for _, c := range s {
 				off = off*10 + int(c-'0')
 			}
+			w.Header().Set("Content-Range", "bytes "+s+"-"+itoa(len(data)-1)+"/"+itoa(len(data)))
 			w.WriteHeader(206)
 			_, _ = w.Write(data[off:])
 			return
@@ -655,7 +656,7 @@ func TestActualSizeFromContentRange(t *testing.T) {
 	dir := t.TempDir()
 	_ = os.WriteFile(filepath.Join(dir, "v.mp4.part"), data[:5000], 0644)
 	// 任务大小是原画 407111481 口径，实际直链转码版更小
-	task := &Task{ID: "testsize01", Name: "v.mp4", Path: "v.mp4", Size: 407111481, SaveDir: dir, Status: "downloading"}
+	task := &Task{ID: "testsize01", Name: "v.mp4", Path: "v.mp4", Size: 407111481, Transcoded: true, SaveDir: dir, Status: "downloading"}
 	if err := a.download(context.Background(), task, srv.URL); err != nil {
 		t.Fatal(err)
 	}
@@ -747,7 +748,7 @@ func TestDownloadStallWatchdog(t *testing.T) {
 }
 
 func TestBatchTasks(t *testing.T) {
-	a := &App{dataDir: t.TempDir(), cancels: map[string]context.CancelFunc{}, sem: make(chan struct{}, 32),
+	a := &App{dataDir: t.TempDir(), cancels: map[string]context.CancelFunc{},
 		tasks: []*Task{{ID: "1", Status: "failed"}, {ID: "2", Status: "failed"}, {ID: "3", Status: "completed"}}}
 	// retry 只处理失败
 	req := httptest.NewRequest("POST", "/api/tasks/batch", strings.NewReader(`{"action":"retry","ids":["1","3"]}`))
@@ -864,11 +865,15 @@ func TestDownloadDedup(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(save, "9.4", "ondisk.mp4"), make([]byte, 500), 0644); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(save, "9.4", "b.mp4"), make([]byte, 200), 0644); err != nil {
+		t.Fatal(err)
+	}
 	a, err := New(filepath.Join(dir, "data"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	a.set.SaveDir = save
+	a.set.Concurrency = 0 // 只检查去重结果，不让模拟的排队任务实际发起下载。
 	a.tasks = []*Task{
 		{ID: "q1", Path: "9.4/a.mp4", Size: 100, Status: "queued", SaveDir: save},
 		{ID: "done1", Path: "9.4/b.mp4", Size: 200, Status: "completed", Done: 200, SaveDir: save},

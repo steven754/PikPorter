@@ -362,17 +362,19 @@ func (c *pikClient) resolveLink(ctx context.Context, shareID, fileID, passToken 
 		if m.Link.URL == "" {
 			continue
 		}
-		if m.IsOrigin && origin == "" {
-			origin = m.Link.URL
+		if m.IsOrigin {
+			if origin == "" {
+				origin = m.Link.URL
+			}
 		} else if trans == "" {
 			trans = m.Link.URL
 		}
 	}
-	if origin == "" && len(f.Medias) > 0 {
-		origin = f.Medias[0].Link.URL
+	if f.sizeInt() > 0 {
+		size = f.sizeInt()
 	}
 	const originCap = 1800 << 20 // 约 1.8GB，免转存原画上限（实测值，非官方）
-	if size > originCap && trans != "" {
+	if (size > originCap || size == 0) && trans != "" {
 		return trans, true, nil
 	}
 	if origin != "" {
