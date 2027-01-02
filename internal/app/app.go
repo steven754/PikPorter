@@ -27,6 +27,7 @@ import (
 )
 
 type Settings struct {
+	Quality     string `json:"quality,omitempty"`
 	SaveDir     string `json:"saveDir"`
 	Concurrency int    `json:"concurrency"`
 	Proxy       string `json:"proxy"`
@@ -35,6 +36,10 @@ type Settings struct {
 }
 
 type Task struct {
+	trace       *taskTrace
+	meter       speedMeter
+	Quality     string `json:"quality,omitempty"` // 仅视频，策略与实际版本分别记录
+	Resolved    bool   `json:"resolved,omitempty"`
 	ID          string `json:"id"`
 	Name        string `json:"name"`
 	Path        string `json:"path"`                  // 相对路径
@@ -59,6 +64,8 @@ type Task struct {
 }
 
 type App struct {
+	taskVersion uint64
+	scan        *residueScan
 	dataDir     string
 	mu          sync.Mutex
 	set         Settings
@@ -78,8 +85,8 @@ func New(dataDir string) (*App, error) {
 	if err := os.MkdirAll(dataDir, 0755); err != nil {
 		return nil, err
 	}
-	a := &App{dataDir: dataDir, cancels: map[string]context.CancelFunc{},
-		set: Settings{Concurrency: 3}}
+	a := &App{dataDir: dataDir, taskVersion: uint64(time.Now().UnixNano()), cancels: map[string]context.CancelFunc{},
+		set: Settings{Concurrency: 3, Quality: qualityAuto}}
 	// secret key
 	kp := filepath.Join(dataDir, "secret.key")
 	if b, err := os.ReadFile(kp); err == nil && len(b) == 32 {
@@ -90,6 +97,11 @@ func New(dataDir string) (*App, error) {
 		_ = os.WriteFile(kp, a.key, 0600)
 	}
 	if err := readJSONFile(filepath.Join(dataDir, "settings.json"), &a.set); err != nil {
+		return nil, err
+	}
+	if q, err := videoQuality(a.set.Quality); err == nil {
+		a.set.Quality = q
+	} else {
 		return nil, err
 	}
 	if a.set.Concurrency < 1 || a.set.Concurrency > 16 {
@@ -111,9 +123,12 @@ func New(dataDir string) (*App, error) {
 	}
 	for _, d := range disk {
 		t := d.Task
+		t.trace = d.Trace
+		t.Error = safeError(t.Error)
 		t.ShareID, t.FileID, t.PassToken, t.PassCode = d.ShareID, d.FileID, d.PassToken, d.PassCode
 		if t.Status == "downloading" || t.Status == "queued" {
 			t.Status = "paused"
+			t.eventLocked("pause", "应用重启，等待手动继续")
 		}
 		t.Speed, t.Note = 0, ""
 		a.tasks = append(a.tasks, &t)
@@ -151,7 +166,10 @@ func writeJSONFile(path string, v any) error {
 	}
 	defer os.Remove(f.Name())
 	enc := json.NewEncoder(f)
-	enc.SetIndent("", "  ")
+	// 任务快照包含近期事件和速度采样，频繁保存时避免额外的缩进和编码开销。
+	if _, tasks := v.([]taskDisk); !tasks {
+		enc.SetIndent("", "  ")
+	}
 	err = enc.Encode(v)
 	if err == nil {
 		err = f.Sync()
@@ -170,10 +188,11 @@ func writeJSONFile(path string, v any) error {
 // PikPak 回 HTTP 400 error_code 3。API 仍用 Task 的 json:"-" 隐藏这些字段。
 type taskDisk struct {
 	Task
-	ShareID   string `json:"shareId"`
-	FileID    string `json:"fileId"`
-	PassToken string `json:"passToken"`
-	PassCode  string `json:"passCode,omitempty"`
+	Trace     *taskTrace `json:"diagnostics,omitempty"`
+	ShareID   string     `json:"shareId"`
+	FileID    string     `json:"fileId"`
+	PassToken string     `json:"passToken"`
+	PassCode  string     `json:"passCode,omitempty"`
 }
 
 func (a *App) saveTasks() error {
@@ -181,6 +200,7 @@ func (a *App) saveTasks() error {
 	a.saveMu.Lock()
 	defer a.saveMu.Unlock()
 	a.mu.Lock()
+	a.taskVersion++
 	disk := taskSnapshot(a.tasks)
 	a.mu.Unlock()
 	if err := writeJSONFile(filepath.Join(a.dataDir, "tasks.json"), disk); err != nil {
@@ -193,7 +213,7 @@ func (a *App) saveTasks() error {
 func taskSnapshot(tasks []*Task) []taskDisk {
 	disk := make([]taskDisk, 0, len(tasks))
 	for _, t := range tasks {
-		disk = append(disk, taskDisk{Task: *t, ShareID: t.ShareID, FileID: t.FileID,
+		disk = append(disk, taskDisk{Task: *t, Trace: t.trace.clone(), ShareID: t.ShareID, FileID: t.FileID,
 			PassToken: t.PassToken, PassCode: t.PassCode})
 	}
 	return disk
@@ -342,7 +362,7 @@ func (a *App) checkSaveDir(dir string) (string, error) {
 // httpClient 按代理设置构造（http/https/socks5）。
 func (a *App) httpClient() *http.Client {
 	// 连接层超时：直链/代理挂起时不能无限等（此前零超时，下载可假死数分钟不报错）。
-	// Body 读取无进展由 downloadOnce 的看门狗处理，这里只管建连与响应头。
+	// Body 读取无进展由 downloadRange 的看门狗处理，这里只管建连与响应头。
 	tr := &http.Transport{Proxy: nil,
 		DialContext:           (&net.Dialer{Timeout: 15 * time.Second}).DialContext,
 		IdleConnTimeout:       60 * time.Second,
@@ -427,7 +447,7 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) {
 				saveErr = err.Error()
 			}
 		}
-		writeJSON(w, map[string]any{"saveDir": s.SaveDir, "concurrency": s.Concurrency,
+		writeJSON(w, map[string]any{"saveDir": s.SaveDir, "concurrency": s.Concurrency, "quality": s.Quality,
 			"proxy": s.Proxy, "account": s.Account, "hasPassword": s.PasswordEnc != "",
 			"accessiblePaths": roots, "accessibleStatus": rootStatus,
 			"saveDirStatus": saveStatus, "saveDirError": saveErr, "inFnOS": inFnOS()})
@@ -435,11 +455,16 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			SaveDir     string `json:"saveDir"`
 			Concurrency int    `json:"concurrency"`
+			Quality     string `json:"quality"`
 			Proxy       string `json:"proxy"`
 			Account     string `json:"account"`
 			Password    string `json:"password"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		if _, err := videoQuality(in.Quality); err != nil {
 			writeErr(w, 400, err)
 			return
 		}
@@ -461,6 +486,9 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) {
 		a.mu.Lock()
 		next := a.set
 		next.SaveDir, next.Concurrency, next.Proxy, next.Account = saveDir, in.Concurrency, in.Proxy, in.Account
+		if in.Quality != "" {
+			next.Quality = in.Quality
+		}
 		if in.Password != "" {
 			next.PasswordEnc = a.encrypt(in.Password)
 		}
@@ -473,6 +501,12 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) {
 		a.mu.Unlock()
 		a.schedule()
 		writeJSON(w, map[string]bool{"ok": true})
+	case path == "/api/logs" && r.Method == "GET":
+		a.handleLogs(w, r)
+	case path == "/api/residue/scan" && r.Method == "POST":
+		a.scanResidue(w, r)
+	case path == "/api/residue/clean" && r.Method == "POST":
+		a.cleanResidue(w, r)
 	case path == "/api/dirs":
 		a.handleDirs(w, r)
 	case path == "/api/parse" && r.Method == "POST":
@@ -481,11 +515,34 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) {
 		a.handleThumb(w, r)
 	case path == "/api/tasks" && r.Method == "GET":
 		a.mu.Lock()
+		version := strconv.FormatUint(a.taskVersion, 10)
+		w.Header().Set("Cache-Control", "no-store")
+		// 结构未变时，只有运行中的任务需要传输进度。日志详情由独立接口按需读取。
+		if r.URL.Query().Get("version") == version {
+			var progress []taskProgress
+			for _, t := range a.tasks {
+				if t.Status == "downloading" {
+					progress = append(progress, taskProgress{ID: t.ID, Done: t.Done, Size: t.Size, Speed: t.Speed, Note: t.Note})
+				}
+			}
+			a.mu.Unlock()
+			writeJSON(w, map[string]any{"version": version, "progress": progress})
+			return
+		}
 		tasks := make([]Task, len(a.tasks))
 		for i, t := range a.tasks {
 			tasks[i] = *t
 		}
 		a.mu.Unlock()
+		// 同批下载通常共用分享链接，整批只需去除一次链接中的提取码。
+		sources := make(map[string]string)
+		for i := range tasks {
+			raw := tasks[i].Source
+			if _, ok := sources[raw]; !ok {
+				sources[raw] = publicSource(raw)
+			}
+			tasks[i].Source = sources[raw]
+		}
 		sort.SliceStable(tasks, func(i, j int) bool {
 			rank := func(s string) int {
 				switch s {
@@ -504,9 +561,10 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) {
 			if rank(tasks[i].Status) != rank(tasks[j].Status) {
 				return rank(tasks[i].Status) < rank(tasks[j].Status)
 			}
-			return tasks[i].Speed > tasks[j].Speed
+			// 同一状态下保持位置稳定，速度变化不应重建整页或移动操作按钮。
+			return false
 		})
-		writeJSON(w, map[string]any{"tasks": tasks})
+		writeJSON(w, map[string]any{"tasks": tasks, "version": version})
 	case path == "/api/tasks" && r.Method == "POST":
 		a.handleCreateTasks(w, r)
 	case path == "/api/tasks/batch" && r.Method == "POST":
@@ -812,7 +870,7 @@ func (a *App) handleParse(w http.ResponseWriter, r *http.Request) {
 					st = "image"
 				}
 				if f.isVideo() {
-					if f.sizeInt() > 1800<<20 {
+					if f.sizeInt() > originCap {
 						st = "transcoded"
 					} else {
 						st = "direct"
@@ -957,7 +1015,7 @@ func (idx targetIndex) duplicate(t *Task, statuses ...string) *Task {
 		if x == t || !slices.Contains(statuses, x.Status) {
 			continue
 		}
-		if !sameRetrySource(t, x) {
+		if !sameRetrySource(t, x) || !t.accepts(x) {
 			continue
 		}
 		// 文件被移走或截断后，历史记录不应阻止重新下载。
@@ -1066,7 +1124,7 @@ func (idx targetIndex) dedupOnRetryLocked(t *Task) string {
 		return "removed"
 	}
 	if dup != nil && dup.Status == "completed" {
-		t.SavedAs = dup.SavedAs
+		t.SavedAs, t.Resolved = dup.SavedAs, true
 		t.SourceSize, t.Size, t.Transcoded = dup.sourceSize(), dup.Size, dup.Transcoded
 		markTaskCompletedLocked(t)
 		return "completed"
@@ -1080,8 +1138,11 @@ func (idx targetIndex) dedupOnRetryLocked(t *Task) string {
 // 沿用已确认的任务 ID、实际下载版本和进度，只有成功保存后才替换失败记录。
 func (t *Task) resubmit(in *Task) *Task {
 	next := *t
+	next.trace = t.trace.clone()
+	next.eventLocked("retry", "重新提交，复用失败任务")
 	next.Status, next.Error, next.Note, next.Speed, next.FinishedAt = "queued", "", "", 0, 0
 	next.ShareID = in.shareKey()
+	next.Quality, next.Resolved = in.Quality, t.Resolved && in.policy() == t.policy()
 	if in.SourceSize > 0 {
 		next.SourceSize = in.SourceSize
 		if !next.Transcoded {
@@ -1103,6 +1164,7 @@ func (t *Task) resubmit(in *Task) *Task {
 
 func (a *App) handleCreateTasks(w http.ResponseWriter, r *http.Request) {
 	var in struct {
+		Quality   string `json:"quality"`
 		ShareID   string `json:"shareId"`
 		PassToken string `json:"passToken"`
 		PassCode  string `json:"passCode"`
@@ -1119,7 +1181,16 @@ func (a *App) handleCreateTasks(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err)
 		return
 	}
-	saveDir, err := a.checkSaveDir(a.settings().SaveDir)
+	cfg := a.settings()
+	if in.Quality == "" {
+		in.Quality = cfg.Quality
+	}
+	policy, err := videoQuality(in.Quality)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	saveDir, err := a.checkSaveDir(cfg.SaveDir)
 	if err != nil {
 		writeErr(w, 400, err)
 		return
@@ -1145,6 +1216,11 @@ func (a *App) handleCreateTasks(w http.ResponseWriter, r *http.Request) {
 			Source: in.Source, SaveDir: saveDir, CreatedAt: time.Now().Unix(),
 			Transcoded: transcoded,
 		}
+		if it.Status == "direct" || it.Status == "transcoded" || (shareFile{Name: it.Path}).isVideo() {
+			t.Quality = policy
+			// 未获取直链前不将按大小预估的转码版当成实际下载版本。
+			t.Transcoded = false
+		}
 		// 同一目标可能已有多个失败副本，优先保留进度最远的一条。
 		var failures []*Task
 		var best *Task
@@ -1154,7 +1230,7 @@ func (a *App) handleCreateTasks(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 				failures = append(failures, x)
-				if best == nil || x.Done > best.Done {
+				if best == nil || (t.accepts(x) && !t.accepts(best)) || (t.accepts(x) == t.accepts(best) && x.Done > best.Done) {
 					best = x
 				}
 			}
@@ -1180,7 +1256,7 @@ func (a *App) handleCreateTasks(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		for _, failed := range failures {
-			if failed.ID != keep.ID && sameRetrySource(failed, keep) && canDropFailure(failed, keep) {
+			if failed.ID != keep.ID && sameRetrySource(failed, keep) && failed.accepts(keep) && canDropFailure(failed, keep) {
 				removed[failed] = true
 			}
 		}
@@ -1201,6 +1277,7 @@ func (a *App) handleCreateTasks(w http.ResponseWriter, r *http.Request) {
 		err = writeJSONFile(filepath.Join(a.dataDir, "tasks.json"), taskSnapshot(next))
 		if err == nil {
 			a.tasks = next
+			a.taskVersion++
 		}
 	}
 	a.mu.Unlock()
@@ -1433,11 +1510,19 @@ func (a *App) transfer(ctx context.Context, t *Task) error {
 		}
 		a.saveTasks()
 	}
-	resolve := func() (string, bool, error) {
+	// 只在仍有断点且画质策略不变时沿用上次取得的版本。手动改策略后重新选择。
+	if t.Resolved && !t.hasCheckpoint() {
+		a.mu.Lock()
+		t.Resolved = false
+		a.taskVersion++
+		a.mu.Unlock()
+	}
+	resolve := func(fallback bool) (string, bool, error) {
 		if err := ctx.Err(); err != nil {
 			return "", false, err
 		}
-		link, tr, err := c.resolveLink(ctx, t.ShareID, t.FileID, t.PassToken, t.sourceSize())
+		policy, fallback := t.linkPreference(fallback)
+		link, tr, err := c.resolveQuality(ctx, t.ShareID, t.FileID, t.PassToken, t.sourceSize(), policy, fallback)
 		if errors.Is(err, errSharePassCode) {
 			code := t.sharePassCode()
 			if code == "" {
@@ -1448,10 +1533,11 @@ func (a *App) transfer(ctx context.Context, t *Task) error {
 			if refreshErr != nil {
 				return "", false, fmt.Errorf("更新分享凭据失败：%w", refreshErr)
 			}
-			link, tr, err = c.resolveLink(ctx, t.ShareID, t.FileID, token, t.sourceSize())
+			link, tr, err = c.resolveQuality(ctx, t.ShareID, t.FileID, token, t.sourceSize(), policy, fallback)
 			if !errors.Is(err, errSharePassCode) && !errors.Is(err, errWrongFile) {
 				a.mu.Lock()
 				t.PassToken, t.PassCode = token, code
+				t.eventLocked("auth", "分享凭据已更新")
 				a.mu.Unlock()
 				a.saveTasks()
 			}
@@ -1459,16 +1545,16 @@ func (a *App) transfer(ctx context.Context, t *Task) error {
 		if errors.Is(err, errSharePassCode) || errors.Is(err, errWrongFile) {
 			return "", false, err
 		}
-		if err != nil && ctx.Err() == nil && cfg.Account != "" && cfg.PasswordEnc != "" {
+		// 仅明确没有免账号直链时使用原有账号兜底，避免网络错误触发网盘转存。
+		if errors.Is(err, errNoDirect) && ctx.Err() == nil && cfg.Account != "" && cfg.PasswordEnc != "" {
 			if lerr := c.login(ctx, cfg.Account, a.decrypt(cfg.PasswordEnc)); lerr != nil {
 				return "", false, fmt.Errorf("%v；账号兜底登录失败: %v", err, lerr)
 			}
-			link, err = c.restoreLink(ctx, t.ShareID, t.FileID, t.PassToken)
-			tr = false
+			link, tr, err = c.restoreLink(ctx, t.ShareID, t.FileID, t.PassToken, policy, fallback)
 		}
 		return link, tr, err
 	}
-	link, tr, err := resolve()
+	link, tr, err := resolve(false)
 	if err != nil {
 		if t.sharePassCode() == "" && errors.Is(err, errSharePassCode) {
 			return fmt.Errorf("旧任务未保存提取码，请重新解析带提取码的链接后重试，已保留下载断点")
@@ -1478,7 +1564,7 @@ func (a *App) transfer(ctx context.Context, t *Task) error {
 	if err := a.selectVariant(t, tr); err != nil {
 		return err
 	}
-	return a.download(ctx, t, link, resolve)
+	return a.downloadStream(ctx, t, link, resolve)
 }
 
 type linkResolver func() (string, bool, error)
@@ -1491,16 +1577,35 @@ func (a *App) download(ctx context.Context, t *Task, link string, resolvers ...l
 	if len(resolvers) > 0 {
 		resolve = resolvers[0]
 	}
+	if resolve == nil {
+		return a.downloadStream(ctx, t, link, nil)
+	}
+	return a.downloadStream(ctx, t, link, func(bool) (string, bool, error) { return resolve() })
+}
+
+func (a *App) downloadStream(ctx context.Context, t *Task, link string, resolve func(bool) (string, bool, error)) error {
 	client := a.httpClient()
 	defer client.CloseIdleConnections()
+	denied, fallback := 0, false
 	// 只有超过本次下载曾达到的最远位置才重置重试次数。
 	// 拒绝 Range 后反复从头下载同一段的情况仍受重试上限保护。
-	peak, attempt := t.Done, 0
+	// 切换版本后分别计算最远位置，较短的转码版也能正常获得重试机会。
+	peaks := map[bool]int64{t.Transcoded: t.Done}
+	attempt := 0
+	var target string
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		err := a.downloadOnce(ctx, client, t, link, attempt > 0)
+		// 同一条直链的连续 206 区间共用一次目录预检。重试或换链时重新检查。
+		if target == "" {
+			var err error
+			target, err = a.prepareDownload(t)
+			if err != nil {
+				return err
+			}
+		}
+		err := a.downloadRange(ctx, client, t, target, link, attempt > 0)
 		if err == nil {
 			a.setNote(t, "")
 			return nil
@@ -1508,12 +1613,14 @@ func (a *App) download(ctx context.Context, t *Task, link string, resolvers ...l
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if t.Done > peak {
-			peak, attempt = t.Done, 0
+		if t.Done > peaks[t.Transcoded] {
+			peaks[t.Transcoded], attempt = t.Done, 0
 		}
 		if errors.Is(err, errMoreRanges) {
+			denied = 0
 			continue
 		}
+		target = ""
 		var re *rangeError
 		var se *stallError
 		isRange := errors.As(err, &re)
@@ -1552,7 +1659,18 @@ func (a *App) download(ctx context.Context, t *Task, link string, resolvers ...l
 		if resolve == nil {
 			continue
 		}
-		nl, tr, rerr := resolve()
+		// 连续两次拒绝访问才尝试备用转码直链。仅原画任务始终禁止降级。
+		if t.policy() != qualityOriginal && !t.Transcoded && isRange && (re.code == 403 || re.code == 410) {
+			denied++
+			fallback = denied >= 2
+		} else {
+			denied = 0
+		}
+		a.mu.Lock()
+		t.traceLocked().Refreshes++
+		t.eventLocked("refresh", reason+"，重新获取直链")
+		a.mu.Unlock()
+		nl, tr, rerr := resolve(fallback)
 		if rerr != nil {
 			a.setNote(t, "")
 			return fmt.Errorf("%s且重新解析失败：%v", reason, rerr)
@@ -1569,6 +1687,7 @@ func (a *App) setNote(t *Task, note string) {
 	t.Note = note
 	if note != "" {
 		t.Speed = 0
+		t.meter = speedMeter{}
 	}
 	a.mu.Unlock()
 }
@@ -1609,27 +1728,35 @@ func (a *App) backupPart(t *Task) error {
 	}
 	a.mu.Lock()
 	t.Done = 0
+	t.meter = speedMeter{}
 	a.mu.Unlock()
 	return nil
 }
 
-func (a *App) downloadOnce(ctx context.Context, client *http.Client, t *Task, link string, refreshed bool) error {
+func (a *App) prepareDownload(t *Task) (string, error) {
 	// 旧任务可能存了相对保存目录（vol3/... 少斜杠）：重试时自动规范化+预检，
 	// 授权/可写问题给明确原因，不再 mkdir 相对路径 permission denied。
 	saveDir, err := a.checkSaveDir(t.SaveDir)
 	if err != nil {
-		return err
+		return "", err
 	}
 	a.mu.Lock()
 	t.SaveDir = saveDir
+	if t.meter.since.IsZero() {
+		t.meter.since = time.Now()
+	}
 	a.mu.Unlock()
 	target, err := safeJoin(saveDir, t.Path)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
-		return fmt.Errorf("无法创建下载目录 %s：%v（请确认授权为读写且授权后已重启应用）", filepath.Dir(target), err)
+		return "", fmt.Errorf("无法创建下载目录 %s：%v（请确认授权为读写且授权后已重启应用）", filepath.Dir(target), err)
 	}
+	return target, nil
+}
+
+func (a *App) downloadRange(ctx context.Context, client *http.Client, t *Task, target, link string, refreshed bool) error {
 	part := t.partPath(target)
 	var offset int64
 	if fi, err := os.Stat(part); err == nil {
@@ -1738,7 +1865,6 @@ func (a *App) downloadOnce(ctx context.Context, client *http.Client, t *Task, li
 	t.Done = done
 	a.mu.Unlock()
 	buf := make([]byte, 256<<10)
-	lastT, lastDone := time.Now(), done
 	for {
 		n, rerr := resp.Body.Read(buf)
 		if n > 0 {
@@ -1753,18 +1879,10 @@ func (a *App) downloadOnce(ctx context.Context, client *http.Client, t *Task, li
 			}
 			done += int64(n)
 			a.mu.Lock()
-			t.Done = done
-			if t.Note != "" {
-				t.Note = "" // 有进展了，清掉换链提示
-			}
+			t.Done, t.Note = done, ""
+			t.meter.bytes += int64(n)
+			t.sampleLocked(time.Now(), false)
 			a.mu.Unlock()
-			if time.Since(lastT) >= time.Second {
-				a.mu.Lock()
-				t.Done = done
-				t.Speed = int64(float64(done-lastDone) / time.Since(lastT).Seconds())
-				a.mu.Unlock()
-				lastT, lastDone = time.Now(), done
-			}
 		}
 		if rerr == io.EOF {
 			break

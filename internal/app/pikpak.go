@@ -377,6 +377,10 @@ func (c *pikClient) listDir(ctx context.Context, shareID, parentID, passToken st
 
 // resolveLink 返回直链与是否转码版。
 func (c *pikClient) resolveLink(ctx context.Context, shareID, fileID, passToken string, size int64) (string, bool, error) {
+	return c.resolveQuality(ctx, shareID, fileID, passToken, size, qualityAuto, false)
+}
+
+func (c *pikClient) resolveQuality(ctx context.Context, shareID, fileID, passToken string, size int64, policy string, fallback bool) (string, bool, error) {
 	if shareID == "" || fileID == "" {
 		return "", false, fmt.Errorf("任务缺少分享信息（share_id/file_id 为空），请重新解析链接创建任务")
 	}
@@ -394,34 +398,9 @@ func (c *pikClient) resolveLink(ctx context.Context, shareID, fileID, passToken 
 	if f.ID != "" && f.ID != fileID {
 		return "", false, errWrongFile
 	}
-	var origin, trans string
-	for _, m := range f.Medias {
-		if m.Link.URL == "" {
-			continue
-		}
-		if m.IsOrigin {
-			if origin == "" {
-				origin = m.Link.URL
-			}
-		} else if trans == "" {
-			trans = m.Link.URL
-		}
-	}
-	if f.sizeInt() > 0 {
-		size = f.sizeInt()
-	}
-	const originCap = 1800 << 20 // 约 1.8GB，免转存原画上限（实测值，非官方）
-	if (size > originCap || size == 0) && trans != "" {
-		return trans, true, nil
-	}
-	if origin != "" {
-		return origin, false, nil
-	}
-	if f.WebContentLink != "" {
-		return f.WebContentLink, false, nil
-	}
-	if trans != "" {
-		return trans, true, nil
+	link, tr, err := f.mediaLink(policy, size, fallback)
+	if !errors.Is(err, errNoDirect) {
+		return link, tr, err
 	}
 	// 图片不走下载接口：用分享预览 thumbnail_link（已请求 SIZE_LARGE
 	// 最大档，枚举只有 SMALL/MEDIUM/LARGE）下大图，非原图；
@@ -431,7 +410,7 @@ func (c *pikClient) resolveLink(ctx context.Context, shareID, fileID, passToken 
 			return strings.TrimSpace(f.ThumbnailLink), true, nil
 		}
 	}
-	return "", false, fmt.Errorf("该文件无免账号直链（非视频需配账号转存兜底）")
+	return "", false, errNoDirect
 }
 
 // login 可选账号兜底。Web 端是公开客户端，不能传 client_secret。
@@ -493,7 +472,7 @@ func traceOwnID(s, fileID string) string {
 }
 
 // restoreLink 转存到自己网盘后取直链（尽力而为，接口可能变化）。
-func (c *pikClient) restoreLink(ctx context.Context, shareID, fileID, passToken string) (string, error) {
+func (c *pikClient) restoreLink(ctx context.Context, shareID, fileID, passToken, policy string, fallback bool) (string, bool, error) {
 	var out struct {
 		RestoreStatus string `json:"restore_status"`
 		RestoreTaskID string `json:"restore_task_id"`
@@ -507,14 +486,14 @@ func (c *pikClient) restoreLink(ctx context.Context, shareID, fileID, passToken 
 		"params":   map[string]string{"trace_file_ids": fileID},
 	}, &out)
 	if err != nil {
-		return "", fmt.Errorf("转存失败: %w", err)
+		return "", false, fmt.Errorf("转存失败: %w", err)
 	}
 	ownID := traceOwnID(out.Params.TraceFileIDs, fileID)
 	if ownID == "" && out.RestoreTaskID != "" {
 		for i := 0; i < 60; i++ {
 			select {
 			case <-ctx.Done():
-				return "", ctx.Err()
+				return "", false, ctx.Err()
 			case <-time.After(2 * time.Second):
 			}
 			var t struct {
@@ -526,13 +505,13 @@ func (c *pikClient) restoreLink(ctx context.Context, shareID, fileID, passToken 
 				} `json:"params"`
 			}
 			if err := c.do(ctx, "GET", apiHost+"/drive/v1/tasks/"+out.RestoreTaskID, nil, &t); err != nil {
-				return "", err
+				return "", false, err
 			}
 			if id := traceOwnID(t.Params.TraceFileIDs, fileID); id != "" {
 				ownID = id
 			}
 			if t.Phase == "PHASE_TYPE_ERROR" || t.Params.ErrorDetail != "" {
-				return "", fmt.Errorf("转存任务失败: %s %s", t.Message, t.Params.ErrorDetail)
+				return "", false, fmt.Errorf("转存任务失败: %s %s", t.Message, t.Params.ErrorDetail)
 			}
 			if t.Phase == "PHASE_TYPE_COMPLETE" || ownID != "" {
 				break
@@ -540,17 +519,15 @@ func (c *pikClient) restoreLink(ctx context.Context, shareID, fileID, passToken 
 		}
 	}
 	if ownID == "" {
-		return "", fmt.Errorf("转存后未取得文件 ID")
+		return "", false, fmt.Errorf("转存后未取得文件 ID")
 	}
 	var f shareFile
 	if err := c.do(ctx, "GET", apiHost+"/drive/v1/files/"+ownID+"?_magic=2021&usage=FETCH&thumbnail_size=SIZE_LARGE", nil, &f); err != nil {
-		return "", err
+		return "", false, err
 	}
-	if f.WebContentLink == "" && len(f.Medias) > 0 {
-		return f.Medias[0].Link.URL, nil
+	link, tr, err := f.mediaLink(policy, f.sizeInt(), fallback)
+	if errors.Is(err, errNoDirect) {
+		return "", false, fmt.Errorf("转存后无下载直链")
 	}
-	if f.WebContentLink == "" {
-		return "", fmt.Errorf("转存后无下载直链")
-	}
-	return f.WebContentLink, nil
+	return link, tr, err
 }

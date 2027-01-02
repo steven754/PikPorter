@@ -16,7 +16,8 @@ button{touch-action:manipulation;-webkit-tap-highlight-color:transparent}.btn:ac
 .item{display:flex;gap:10px;align-items:center;padding:10px 4px;border-bottom:1px solid #eef1f6}
 .item .grow{overflow-wrap:anywhere;word-break:break-word}.item .btn{flex:none}.err{overflow-wrap:anywhere}
 #fileList{min-width:0;margin:0 0 14px}
-.download-row{margin-top:14px;flex-wrap:wrap}
+#fileList .item,#taskList .item{content-visibility:auto;contain-intrinsic-size:auto 70px}
+.download-row{margin-top:14px;flex-wrap:wrap;position:sticky;bottom:0;background:#fff;padding:12px 0;border-top:1px solid #e5e9f0;z-index:1}
 #downloadStatus{overflow-wrap:anywhere;min-width:min(180px,100%)}
 #downloadBtn[aria-busy=true]{opacity:1;cursor:wait}
 #downloadBtn[aria-busy=true]::before{content:"";display:inline-block;width:12px;height:12px;border:2px solid #ffffff66;border-top-color:white;border-radius:50%;margin-right:8px;vertical-align:-3px;animation:submitting .8s linear infinite}
@@ -54,6 +55,50 @@ label{font-size:13px;color:#475467;display:block;margin:12px 0 6px}
 .modal-mask{padding:10px;align-items:flex-end}.modal{max-height:92vh}
 .modal-foot .btn{flex:1 1 40%}.dir-row{flex-wrap:wrap}.dir-row .grow{flex:1 1 calc(100% - 90px)}
 h1{font-size:21px}.hint{overflow-wrap:anywhere}}
+
+.quality-row,.tools,.toolbar,.log-line,.file-line,.event{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+.quality-row{padding:12px 14px;background:#f4f8ff;border:1px solid #dae7fb;border-radius:10px;margin:0 0 14px}
+.quality-row label,.tools label,.toolbar label,.log-line label{margin:0}
+.quality-row select,.tools select,.tools input[type=search]{width:auto;min-width:145px;max-width:100%;background:#fff;color:inherit}
+.quality-row .small{min-width:160px;flex:1;color:#536988;line-height:1.65}
+.tools,.toolbar{margin:0 0 14px;gap:10px}
+.tools input[type=search]{flex:1 1 210px;min-width:120px}
+.tools label,.toolbar label{display:flex;align-items:center;gap:6px;cursor:pointer}
+.tools input[type=checkbox],.toolbar input[type=checkbox],.file-line input{width:18px;height:18px;accent-color:#1668dc;flex:none}
+.small-link{color:#145dc5;text-decoration:none;background:transparent;border:0;font-size:14px;padding:8px 5px;cursor:pointer}
+.small-link:hover{text-decoration:underline}
+.btn:disabled{cursor:not-allowed}
+.btn.danger{color:white;background:#bc3326}
+.log-line,.file-line,.event{padding:13px 0;border-bottom:1px solid #e7ecf4;font-size:14px}
+.log-line:last-child,.file-line:last-child,.event:last-child{border-bottom:0}
+.file-line{margin:0;cursor:pointer;flex-wrap:nowrap}
+.log-line .grow,.file-line .grow,.event .grow,.path{overflow-wrap:anywhere;min-width:120px}
+.log-line .small,.file-line .small,.event .small,.notice{line-height:1.7;color:#596b85}
+.log-line .small,.file-line .small{margin-top:5px}
+.log-line .err{margin-top:5px}
+.metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-bottom:14px}
+.metrics div{background:#fff;border:1px solid #dfe7f3;border-radius:12px;padding:15px 16px;font-size:13px;color:#5b6c83}
+.metrics b{display:block;color:#1e3452;font-size:20px;line-height:1.4;margin-top:4px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.pager{display:flex;gap:12px;justify-content:center;align-items:center;margin:10px auto}
+.notice{padding:10px 12px;border-radius:9px;background:#f0f5fc;font-size:13px;margin-bottom:12px;overflow-wrap:anywhere}
+.notice.warn{background:#fff6e6;color:#884111}
+.notice.good{background:#edf8f3;color:#146849}
+.path{font-size:15px;font-weight:600}
+.chart{display:flex;align-items:flex-end;gap:4px;height:105px;border-bottom:1px solid #dce4ed;margin:16px 0 8px;background:repeating-linear-gradient(to top,#eaf0f9 0 1px,transparent 1px 33.33%)}
+.chart span{display:block;flex:1;max-width:48px;min-width:2px;background:#558fee;border-radius:4px 4px 0 0}
+.chart span:hover,.chart span:focus{background:#1758ba}
+.empty{text-align:center;padding:24px 6px;color:#627693;font-size:14px;line-height:1.8}
+#scanBox .toolbar{position:sticky;top:0;background:#fff;z-index:1;padding:8px 0;border-bottom:1px solid #e4eaf1}
+@media(max-width:700px){
+ .metrics{grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}
+ .metrics div{padding:11px}.metrics b{font-size:17px}
+ .quality-row .small{flex-basis:100%}.quality-row select{flex:1}
+ .log-line,.event{gap:6px 10px}.log-line .grow{flex-basis:65%}.event .grow{flex-basis:100%}
+ .event .small{font-size:11px}.file-line{gap:8px}.file-line .grow{min-width:0}.file-line .tag{white-space:normal}
+ .tools input[type=search]{flex-basis:100%}.tools .btn{flex:1 1 auto}
+ .nav{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px}.nav button{text-align:center;padding:9px 4px;font-size:14px}
+ .btn.log-btn{flex:1 1 23%}
+}
 </style></head><body><div class="wrap">
 <div class="side"><div class="logo">Pik直下</div><div class="sub">分享链接直接下载到 NAS</div>
 <div class="nav" id="nav"></div></div>
@@ -65,13 +110,16 @@ const $=s=>document.querySelector(s);
 // 必须以当前路径补斜杠为基准拼绝对路径。
 const BASE=(()=>{let p=location.pathname;if(p.endsWith('/index.html'))p=p.slice(0,-'index.html'.length);if(!p.endsWith('/'))p+='/';return p})();
 let page='parse',parsed=null,checked=new Set(),settings=null,tasks=[],lastUrl='',lastPwd='';
-const pages=[['parse','链接解析'],['tasks','下载任务'],['history','历史记录'],['settings','设置']];
+const pages=[['parse','链接解析'],['tasks','下载任务'],['history','历史记录'],['logs','下载日志'],['residue','残留文件'],['settings','设置']];
 function fmt(n){if(!n)return '0 B';const u=['B','KB','MB','GB','TB'];let i=0;while(n>=1024&&i<4){n/=1024;i++}return n.toFixed(i?1:0)+' '+u[i]}
 function esc(s){return String(s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
 async function api(p,opt){const r=await fetch(BASE+p,opt);const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||('HTTP '+r.status));return d}
 function nav(){$('#nav').innerHTML=pages.map(p=>'<button class="'+(page===p[0]?'on':'')+'" onclick="go(\''+p[0]+'\')">'+p[1]+'</button>').join('')}
-function go(p,message=''){
- cancelParse();stopThumbs();page=p;taskSig='';startResult=message;nav();
+function go(p,message='',taskID=''){
+ cancelParse();stopThumbs();logSeq++;scanSeq++;
+ if(p!=='residue'){scanData=null;scanSel.clear();}
+ if(p==='logs')logID=taskID;
+ page=p;taskSig='';taskVersion='';startResult=message;nav();
  if(p==='tasks'&&message){
   $('#main').innerHTML='<h1>下载任务</h1><div class="card" role="status">'+esc(message)+' · 正在加载任务列表…</div>';
   window.scrollTo(0,0);
@@ -82,33 +130,76 @@ async function loadSettings(){settings=await api('api/settings')}
 async function render(){
  try{
   if(!settings)await loadSettings();
-  if(page==='parse')renderParse();else if(page==='tasks'||page==='history')await renderTasks();else renderSettings();
+  if(page==='parse')renderParse();
+  else if(page==='tasks'||page==='history')await renderTasks();
+  else if(page==='logs')renderLogs();
+  else if(page==='residue')renderResidue();
+  else renderSettings();
  }catch(e){
   $('#main').innerHTML='<h1>加载失败</h1><div class="card">'+(page==='tasks'&&startResult?'<p>'+esc(startResult)+'</p>':'')+'<div class="err">'+esc(e.message)+'</div><div class="row" style="margin-top:12px"><button class="btn" onclick="settings=null;render()">重试</button></div></div>';
  }
 }
 let submitting=null,downloadError='',thumbQueue=null;
+const qualityNames={auto:'允许转码',prefer:'原画优先',original:'仅原画'};
+const qualityHints={
+ auto:'延续旧版规则。超过约 1.8 GB 或大小未知的视频优先用转码版，其他视频优先原画。',
+ prefer:'优先下载原画。没有原画或原画直链连续两次拒绝访问时，允许改用转码版。',
+ original:'没有可用原画时会提示失败并保留断点，不下载转码版。'
+};
+function qualityPicker(value,forBatch){
+ const mode=qualityNames[value]?value:'auto',id=forBatch?'batchQuality':'quality';
+ return '<div class="quality-row"><label for="'+id+'">'+(forBatch?'本批视频画质':'默认视频画质')+'</label>'
+  +'<select id="'+id+'" onchange="changeQuality(this)">'+Object.entries(qualityNames).map(([k,name])=>'<option value="'+k+'" '+(mode===k?'selected':'')+'>'+name+'</option>').join('')+'</select>'
+  +'<span class="small" id="'+id+'Hint">'+qualityHints[mode]+(forBatch?' 实际版本会显示在任务中。':' 只影响新提交的视频。')+'</span></div>';
+}
+function predictedLabel(mode,large){
+ return mode==='original'?'仅原画':mode==='prefer'?'原画优先':large?'预计转码':'优先原画';
+}
+function changeQuality(el){
+ const batch=el.id==='batchQuality';
+ $('#'+el.id+'Hint').textContent=qualityHints[el.value]+(batch?' 实际版本会显示在任务中。':' 只影响新提交的视频。');
+ if(batch&&parsed){
+  parsed.quality=el.value;
+  updateSelection();
+  for(const tag of document.querySelectorAll('[data-large]')){
+   tag.textContent=predictedLabel(el.value,tag.dataset.large==='1');
+   tag.className='tag '+(tag.textContent==='预计转码'?'transcoded':'direct');
+  }
+ }
+}
+function variantLabel(t){
+ if(!t.resolved&&t.status!=='completed'&&t.quality)return qualityNames[t.quality]||'';
+ if(t.transcoded)return /\.(png|jpe?g|webp|gif|bmp|heic|heif|avif|tiff?|svg)$/i.test(t.name||t.path||'')?'预览大图':'转码版';
+ return t.quality?'原画':'';
+}
+function variantTag(t){
+ const label=variantLabel(t);
+ return label?' <span class="tag '+(t.transcoded&&t.resolved?'transcoded':'direct')+'">'+label+'</span>':'';
+}
 function renderParse(){
  stopThumbs();
  let h='<h1>链接解析</h1><div class="hint">粘贴 PikPak 分享链接，勾选文件直接下载到 NAS。视频免账号免转存；非视频需在设置里配可选账号。列表每行直接显示图片缩略图/视频封面，点缩略图看大图。</div>';
  h+='<div class="card"><div class="row parse-row"><div class="grow url-wrap"><input id="url" placeholder="https://mypikpak.com/s/xxxx" value="'+esc(lastUrl)+'" inputmode="url" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" oninput="onUrlInput(this)" onpaste="onPasteText(event)" onkeydown="if(event.key===\'Enter\')doParse()"></div><button class="btn ghost" id="pasteBtn" onclick="pasteLink()">粘贴</button><div class="pwd-wrap" style="width:130px"><input id="pwd" placeholder="提取码(可选)" value="'+esc(lastPwd)+'" oninput="onPwdInput(this)" onkeydown="if(event.key===\'Enter\')doParse()"></div><button class="btn" id="parseBtn" onclick="doParse()">解析</button></div><div class="phint" id="phint"></div><div class="err" id="perr"></div></div>';
  if(parsed){
   if(parsed.backfilled>0)h+='<div id="backfilled" class="card" style="border-color:#9fd3a8;background:#f0faf2">已为 '+parsed.backfilled+' 个旧任务回填提取码，可直接到「下载任务」批量重试，无需重新勾选下载。</div>';
-  h+='<fieldset class="card" id="fileList"><div class="row"><b>文件列表</b><span class="small">共 '+parsed.items.filter(i=>!i.isFolder).length+' 个文件</span><span class="grow"></span><button class="btn ghost" onclick="selAll(true)">全选可下</button><button class="btn ghost" onclick="selAll(false)">取消全选</button></div>';
+  const mode=parsed.quality||settings.quality||'auto';
+  const hasVideo=parsed.items.some(i=>i.media==='video'||i.status==='direct'||i.status==='transcoded');
+  h+='<fieldset class="card" id="fileList">'+(hasVideo?qualityPicker(mode,true):'')+'<div class="row"><b>文件列表</b><span class="small">共 '+parsed.items.filter(i=>!i.isFolder).length+' 个文件</span><span class="grow"></span><button class="btn ghost" onclick="selAll(true)">全选可下</button><button class="btn ghost" onclick="selAll(false)">取消全选</button></div>';
   for(const i of parsed.items){
    const dis=i.isFolder||(i.status==='need-account'&&!parsed.hasAccount);
-   const label={'direct':'可直下','transcoded':'转码版','need-account':'需账号','image':'大图直下','folder':'文件夹'}[i.status];
+   const video=i.status==='direct'||i.status==='transcoded',large=i.status==='transcoded'||!i.size;
+   const label=video?predictedLabel(mode,large):{'need-account':'需账号','image':'大图直下','folder':'文件夹'}[i.status];
    // 每行直接展示缩略图：图片缩略图/视频封面都显示，点开大图；无图占位+小字说明
    let thumbHtml,note='';
    if(i.isFolder){thumbHtml='<div class="thumb-empty" title="文件夹">📁</div>';}
    else if(i.thumb){
-    thumbHtml='<img class="thumb" loading="lazy" fetchpriority="low" data-src="'+esc(BASE+'api/thumb?u='+encodeURIComponent(i.thumb))+'" alt="" data-alt="'+esc(i.path)+'" title="点击看大图" onclick="openPreview(\''+i.id+'\')" onerror="thumbError(this)">';
+    thumbHtml='<img class="thumb" loading="lazy" fetchpriority="low" data-src="'+esc(BASE+'api/thumb?u='+encodeURIComponent(i.thumb))+'" alt="" data-alt="'+esc(i.path)+'" title="点击看大图" data-id="'+esc(i.id)+'" onclick="openPreview(this.dataset.id)" onerror="thumbError(this)">';
     if(i.thumbKind==='thumbnail'&&i.media==='image')note=' · 可预览（点缩略图看大图）';
     else if(i.thumbKind==='thumbnail'&&i.media==='video')note=' · 视频封面（点缩略图看大图）';
     else if(i.thumbKind==='thumbnail')note=' · 点缩略图看大图';
     else if(i.media==='image'||i.media==='video')note=' · 无预览图（仅文件图标）';
    }else{thumbHtml='<div class="thumb-empty">无图</div>';note=' · 无预览图';}
-   h+='<div class="item"><input type="checkbox" class="fileCheck" value="'+esc(i.id)+'" style="width:auto" '+(checked.has(i.id)?'checked':'')+(dis?' disabled':'')+' onchange="toggle(this.value,this.checked)">'+thumbHtml+'<div class="grow"><div>'+esc(i.path)+'</div><div class="small">'+(i.isFolder?'':fmt(i.size))+note+(i.status==='need-account'&&!parsed.hasAccount?' · 未配账号不可下':'')+(i.status==='transcoded'?' · 大视频原画受限，下完整转码版':'')+(i.status==='image'?' · 预览大图，非原图（原图需账号）':'')+'</div></div><span class="tag '+i.status+'">'+label+'</span></div>';
+   h+='<div class="item"><input type="checkbox" class="fileCheck" value="'+esc(i.id)+'" style="width:auto" '+(checked.has(i.id)?'checked':'')+(dis?' disabled':'')+' onchange="toggle(this.value,this.checked)">'+thumbHtml+'<div class="grow"><div>'+esc(i.path)+'</div><div class="small">'+(i.isFolder?'':fmt(i.size))+note+(i.status==='need-account'&&!parsed.hasAccount?' · 未配账号不可下':'')+(i.status==='image'?' · 预览大图，非原图（原图需账号）':'')+'</div></div><span class="tag '+(video?(label==='预计转码'?'transcoded':'direct'):i.status)+'"'+(video?' data-large="'+(large?1:0)+'"':'')+'>'+label+'</span></div>';
   }
   h+='<div class="row download-row"><span id="downloadCount"></span><span class="grow small" id="downloadStatus" role="status"></span><button class="btn" id="downloadBtn" onclick="startDl()">开始下载</button></div></fieldset>';
  }
@@ -117,9 +208,13 @@ function renderParse(){
 }
 // 勾选时保留列表和已加载的封面，只更新统计与按钮。
 function updateSelection(){
- let count=0,total=0;
- for(const i of parsed.items)if(checked.has(i.id)){count++;total+=i.size;}
- $('#downloadCount').textContent='已选 '+count+' 个 · '+fmt(total);
+ let count=0,total=0,video=false;
+ for(const i of parsed.items)if(checked.has(i.id)){
+  count++;total+=i.size;
+  if(i.status==='direct'||i.status==='transcoded')video=true;
+ }
+ const mode=parsed.quality||settings.quality||'auto';
+ $('#downloadCount').textContent='已选 '+count+' 个 · '+fmt(total)+(video?' · '+qualityNames[mode]:'');
  updateDownloadState();
 }
 function toggle(id,on){
@@ -317,7 +412,7 @@ async function startDl(){
  try{
   // 与创建任务接口对齐，避免将每个文件的长封面地址等预览字段传回 NAS。
   const items=share.items.filter(i=>checked.has(i.id)).map(({id,name,path,size,status})=>({id,name,path,size,status}));
-  const d=await api('api/tasks',{method:'POST',priority:'high',signal:controller.signal,headers:{'Content-Type':'application/json'},body:JSON.stringify({shareId:share.shareId,passToken:share.passToken,passCode:share.passCode||'',source:share.source,items})});
+  const d=await api('api/tasks',{method:'POST',priority:'high',signal:controller.signal,headers:{'Content-Type':'application/json'},body:JSON.stringify({quality:share.quality||settings.quality||'auto',shareId:share.shareId,passToken:share.passToken,passCode:share.passCode||'',source:share.source,items})});
   if(!d.ok)throw new Error('未收到有效回执，请先到下载任务页核对');
   const result='已加入队列 '+(d.count||0)+' 个'+(d.skipped?'，跳过重复 '+d.skipped+' 个'+(d.alreadyDone?'（其中 '+d.alreadyDone+' 个已下载完成）':''):'')
    +(d.removed?'，已清理 '+d.removed+' 条重复失败记录':'');
@@ -333,13 +428,14 @@ async function startDl(){
   if(page==='parse'){updateDownloadState();if(thumbQueue)thumbQueue.pump();}
  }
 }
-let taskSig='',startResult='',taskLoad=0,taskApplied=0;const taskSel=new Set();
+let taskSig='',taskVersion='',startResult='',taskLoad=0,taskApplied=0;const taskSel=new Set(),taskByID=new Map();
 function canCancel(t){return t.status!=='completed'&&t.status!=='cancelled';}
 function taskButtons(t){
  let h='';
  if(t.status==='downloading'||t.status==='queued')h+='<button class="btn ghost" onclick="act(this,\''+t.id+'\',\'pause\')">暂停</button>';
  if(t.status==='paused'||t.status==='failed'||t.status==='cancelled')h+='<button class="btn ghost" onclick="act(this,\''+t.id+'\',\'retry\')">继续/重试</button>';
  if(canCancel(t))h+='<button class="btn red" onclick="act(this,\''+t.id+'\',\'cancel\')">取消</button>';
+ h+='<button class="btn ghost log-btn" data-task="'+esc(t.id)+'" onclick="openTaskLog(this.dataset.task)">日志</button>';
  h+='<button class="btn ghost" onclick="act(this,\''+t.id+'\',\'delete\')">删除记录</button>';
  return h;
 }
@@ -349,12 +445,30 @@ function taskMeta(t){
  const st={'downloading':'下载中','queued':'排队','paused':'已暂停','completed':'已完成','failed':'失败','cancelled':'已取消'}[t.status]||t.status;
  return {pct:pct,text:st+' · '+pct+'% · '+fmt(t.done)+' / '+fmt(t.size)+(t.speed?' · '+fmt(t.speed)+'/s'+eta:'')+(t.note?' · '+t.note:'')};
 }
+function updateProgress(t){
+ const m=taskMeta(t);
+ const meta=document.querySelector('[data-meta="'+t.id+'"]');
+ const bar=document.querySelector('[data-bar="'+t.id+'"]');
+ if(meta)meta.textContent=m.text;
+ if(bar)bar.style.width=m.pct+'%';
+}
 async function renderTasks(){
  const view=page;
  if(view!=='tasks'&&view!=='history')return;
- const seq=++taskLoad,d=await api('api/tasks');
+ const seq=++taskLoad,version=taskSig&&$('#taskList')?taskVersion:'';
+ const d=await api('api/tasks'+(version?'?version='+encodeURIComponent(version):''));
  if(page!==view||seq<taskApplied)return;
- taskApplied=seq;tasks=d.tasks||[];
+ taskApplied=seq;
+ if(version&&d.version===version&&'progress' in d){
+  if(taskVersion!==version)return;
+  for(const p of d.progress||[]){
+   const task=taskByID.get(p.id);
+   if(task){Object.assign(task,p);if(view==='tasks')updateProgress(task);}
+  }
+  return;
+ }
+ taskVersion=d.version||'';tasks=d.tasks||[];taskByID.clear();
+ for(const t of tasks)taskByID.set(t.id,t);
  if(taskSel.size){
   const existing=new Set(tasks.map(t=>t.id));
   for(const id of taskSel)if(!existing.has(id))taskSel.delete(id);
@@ -362,15 +476,9 @@ async function renderTasks(){
  const list=page==='history'?tasks.filter(t=>t.status==='completed'):tasks;
  // 结构签名（任务集合+状态+错误）不变时只增量更新进度文本/进度条，
  // 不替换 DOM 节点，轮询不会吞掉手机点击
- const sig=page+'|'+list.map(t=>t.id+':'+t.status+':'+(t.error||'')+':'+(t.note||'')).join(',');
+ const sig=page+'|'+list.map(t=>[t.id,t.status,t.error,t.savedAs,t.transcoded,t.resolved,t.quality].join(':')).join(',');
  if(sig===taskSig&&$('#taskList')){
-  for(const t of list){
-   const m=taskMeta(t);
-   const meta=document.querySelector('[data-meta="'+t.id+'"]');
-   const bar=document.querySelector('[data-bar="'+t.id+'"]');
-   if(meta)meta.textContent=m.text;
-   if(bar)bar.style.width=m.pct+'%';
-  }
+  for(const t of list)if(t.status==='downloading')updateProgress(t);
   updateBatchBar(list);
   return;
  }
@@ -384,7 +492,7 @@ async function renderTasks(){
  if(!list.length)h+='<div class="small">暂无任务</div>';
  for(const t of list){
   const m=taskMeta(t);
-  h+='<div class="item">'+(page==='tasks'?'<input type="checkbox" class="tsel" '+(taskSel.has(t.id)?'checked ':'')+'onchange="toggleSel(\''+t.id+'\',this.checked)">':'')+'<div class="grow"><div>'+esc(t.savedAs||t.path)+(t.transcoded?' <span class="tag transcoded">转码版</span>':'')+'</div><div class="small" data-meta="'+t.id+'">'+esc(m.text)+'</div>'+(t.error?'<div class="err">'+esc(t.error)+'</div>':'')+'<div class="bar"><i data-bar="'+t.id+'" style="width:'+m.pct+'%"></i></div></div>'+taskButtons(t)+'</div>';
+  h+='<div class="item">'+(page==='tasks'?'<input type="checkbox" class="tsel" '+(taskSel.has(t.id)?'checked ':'')+'onchange="toggleSel(\''+t.id+'\',this.checked)">':'')+'<div class="grow"><div>'+esc(t.savedAs||t.path)+variantTag(t)+'</div><div class="small" data-meta="'+t.id+'">'+esc(m.text)+'</div>'+(t.error?'<div class="err">'+esc(t.error)+'</div>':'')+'<div class="bar"><i data-bar="'+t.id+'" style="width:'+m.pct+'%"></i></div></div>'+taskButtons(t)+'</div>';
  }
  h+='</div>';$('#main').innerHTML=h;updateBatchBar(list);
 }
@@ -461,6 +569,163 @@ async function act(btn,id,a){
  catch(e){alert(e.message);if(btn){btn.disabled=false;btn.textContent=btn.dataset.label||btn.textContent;}}
  finally{actPending.delete(key);}
 }
+function clockText(sec){
+ return new Date(sec*1000).toLocaleString('zh-CN',{hour12:false});
+}
+function metrics(entries){
+ return '<div class="metrics">'+entries.map(([key,v])=>'<div>'+key+'<b>'+esc(String(v))+'</b></div>').join('')+'</div>';
+}
+function pager(current,count,size,action){
+ if(count<=size)return '';
+ const pages=Math.ceil(count/size);
+ return '<div class="pager"><button class="btn ghost" '+(current<=1?'disabled':'')+' onclick="'+action+'('+(current-1)+')">上一页</button>'
+  +'<span class="small">'+current+' / '+pages+'</span><button class="btn ghost" '+(current>=pages?'disabled':'')+' onclick="'+action+'('+(current+1)+')">下一页</button></div>';
+}
+let logSeq=0,logID='',logQuery='',logPage=1,logFailed=false,logLive=false;
+const statusLabel={queued:'排队',downloading:'下载中',completed:'已完成',failed:'失败',paused:'已暂停',cancelled:'已取消'};
+const eventLabel={start:'启动',retry:'重试',link:'版本',refresh:'换链',auth:'凭据',completed:'完成',failed:'失败',pause:'暂停',cancel:'取消'};
+function openTaskLog(id){go('logs','',id);}
+function logsURL(exportFile){
+ const opt=logID?'id='+encodeURIComponent(logID):'page='+logPage+'&q='+encodeURIComponent(logQuery)+'&failed='+(logFailed?'1':'0');
+ return 'api/logs?'+opt+(exportFile?'&export=1':'');
+}
+function searchLog(){
+ logQuery=$('#logQuery').value.trim();logFailed=$('#logFailed').checked;
+ showLogPage(1);
+}
+function showLogPage(n){logPage=n;loadLogs();}
+function renderLogs(){
+ logLive=false;
+ const nav=logID?'<button class="btn ghost" onclick="go(\'logs\')">返回日志列表</button>':
+  '<input type="search" placeholder="搜索文件名或相对路径" aria-label="搜索日志" id="logQuery" value="'+esc(logQuery)+'" onkeydown="if(event.key===\'Enter\')searchLog()">'
+  +'<label><input type="checkbox" id="logFailed" '+(logFailed?'checked':'')+' onchange="searchLog()">只看失败</label>'
+  +'<button class="btn" onclick="searchLog()">查询</button>';
+ $('#main').innerHTML='<h1>下载日志</h1><div class="hint">记录任务的失败原因、换链和速度变化。导出会隐藏文件名、目录、链接和凭据。</div>'
+  +'<div class="tools">'+nav+'<button class="btn ghost" onclick="loadLogs()">刷新</button><a class="small-link" id="exportLogs" download="pikporter-diagnostics.json">导出脱敏日志</a></div><div id="logsBody"></div>';
+ loadLogs();
+}
+async function loadLogs(silent=false){
+ const el=$('#logsBody');if(!el||page!=='logs')return;
+ const seq=++logSeq;
+ if(!silent)el.innerHTML='<div class="card empty" role="status">正在读取日志…</div>';
+ try{
+  const d=await api(logsURL(false));
+  if(page!=='logs'||seq!==logSeq||el!==$('#logsBody'))return;
+  $('#exportLogs').href=BASE+logsURL(true);
+  if(logID){
+   logLive=['queued','downloading'].includes(d.tasks[0].status);
+   el.innerHTML=logDetails(d.tasks[0]);return;
+  }
+  if(logPage>1&&!d.tasks.length){showLogPage(Math.max(1,Math.ceil(d.total/d.pageSize)));return;}
+  const rows=d.tasks.map(t=>'<div class="log-line"><div class="grow"><div class="path">'+esc(t.name)+variantTag(t)+'</div>'
+   +'<div class="small">'+esc(statusLabel[t.status])+' · 启动 '+(t.starts||0)+' 次 · 换链 '+(t.refreshes||0)+' 次 · 峰值 '+(t.peak?fmt(t.peak)+'/s':'—')+'</div>'
+   +(t.reason?'<div class="err">'+esc(t.reason)+'</div>':'')+'</div>'
+   +'<button class="btn ghost" data-task="'+esc(t.id)+'" onclick="openTaskLog(this.dataset.task)">查看详情</button></div>').join('');
+  el.innerHTML='<div class="card"><div class="small">共 '+d.total+' 条任务记录 · 日志随任务记录一同保留</div>'
+   +(rows||'<div class="empty">没有匹配的任务日志</div>')+'</div>'+pager(d.page,d.total,d.pageSize,'showLogPage');
+ }catch(e){if(page==='logs'&&seq===logSeq){logLive=false;el.innerHTML='<div class="card err">'+esc(e.message)+'</div>';}}
+}
+function logDetails(t){
+ const samples=t.samples||[],events=t.events||[];
+ const peak=Math.max(1,...samples.map(s=>s.speed));
+ let chart='<div class="empty">有下载数据后显示采样速度</div>';
+ if(samples.length){
+  chart='<div class="chart">'+samples.map(s=>{
+   const desc=clockText(s.at)+' · '+fmt(s.speed)+'/s';
+   return '<span tabindex="0" title="'+esc(desc)+'" aria-label="'+esc(desc)+'" style="height:'+Math.max(2,s.speed/peak*100)+'%"></span>';
+  }).join('')+'</div><div class="row small"><span class="grow">'+clockText(samples[0].at)+'</span>'
+   +'<span>最近 '+fmt(samples[samples.length-1].speed)+'/s · '+clockText(samples[samples.length-1].at)+'</span></div>';
+ }
+ const timeline=events.slice().reverse().map(e=>'<div class="event"><time class="small">'+clockText(e.at)+'</time><span class="tag '+(e.kind==='failed'?'transcoded':'image')+'">'+esc(eventLabel[e.kind]||'记录')+'</span><div class="grow">'+esc(e.message)+'</div><span class="small">'+fmt(e.done)+'</span></div>').join('');
+ return '<div class="card"><div class="path">'+esc(t.name)+variantTag(t)+'</div><div class="small" style="margin-top:6px">'+esc(statusLabel[t.status])+' · '+fmt(t.done)+' / '+fmt(t.size)+(t.quality&&t.resolved?' · '+esc(qualityNames[t.quality]):'')+(logLive?' · 自动刷新':'')+'</div></div>'
+  +(t.reason?'<div class="notice warn">'+esc(t.reason)+'</div>':'')
+  +metrics([['启动次数',t.starts||0],['换链次数',t.refreshes||0],['当前速度',t.speed?fmt(t.speed)+'/s':'—'],['峰值速度',t.peak?fmt(t.peak)+'/s':'—']])
+  +'<div class="card"><b>速度变化</b> <span class="small">最近 36 个采样点</span>'+chart+'</div>'
+  +'<div class="card"><b>任务事件</b> <span class="small">最近 32 条 · 最新在前</span>'+(timeline||'<div class="empty">暂无事件。升级前的任务从下次启动时开始记录。</div>')+'</div>';
+}
+let scanSeq=0,scanData=null,scanPage=1,scanUnknown=false;
+const scanSel=new Set(),scanPageSize=40;
+function renderResidue(){
+ scanData=null;scanSel.clear();scanUnknown=false;
+ $('#main').innerHTML='<h1>残留文件</h1><div class="hint">仅扫描当前保存目录。跳过符号链接、隐藏目录和任务关联文件。清理会永久删除所选文件。</div>'
+  +'<div class="card"><div class="tools" style="margin:0"><div class="grow path" id="scanDir">'+esc(settings.saveDir||'请先在设置中选择保存目录')+'</div>'
+  +'<button class="btn" id="scanBtn" '+(settings.saveDir?'':'disabled')+' onclick="scanFiles()">扫描目录</button></div></div>'
+  +'<div id="scanStatus" role="status"></div><div id="scanBox"></div>';
+}
+function scanNotice(message,style=''){
+ $('#scanStatus').innerHTML=message?'<div class="notice '+style+'">'+esc(message)+'</div>':'';
+}
+async function scanFiles(result=''){
+ const seq=++scanSeq,btn=$('#scanBtn');
+ scanData=null;scanSel.clear();scanPage=1;scanUnknown=false;
+ btn.disabled=true;$('#scanBox').innerHTML='';
+ scanNotice(result+' 正在扫描目录…');
+ try{
+  const d=await api('api/residue/scan',{method:'POST'});
+  if(page!=='residue'||seq!==scanSeq)return;
+  scanData=d;
+  $('#scanDir').textContent=d.dir;
+  const warning=(d.truncated?'结果达到上限，本次仅列出前 '+d.items.length+' 项。':'')+(d.unreadable?'有 '+d.unreadable+' 处无法读取。':'');
+  scanNotice(result+warning,warning?'warn':'good');
+  renderScan(1);
+ }catch(e){if(page==='residue'&&seq===scanSeq)scanNotice(result+' 扫描失败，'+e.message,'warn');}
+ finally{btn.disabled=false;btn.textContent='重新扫描';}
+}
+function renderScan(n){
+ const d=scanData;if(!d)return;
+ scanPage=n;
+ const unknown=d.items.filter(f=>f.unknown).length,items=d.items.filter(f=>scanUnknown||!f.unknown);
+ const rows=items.slice((n-1)*scanPageSize,n*scanPageSize).map(f=>
+  '<label class="file-line"><input type="checkbox" data-key="'+esc(f.id)+'" '+(scanSel.has(f.id)?'checked':'')+' onchange="toggleResidue(this.dataset.key,this.checked)">'
+  +'<div class="grow"><div class="path">'+esc(f.path)+'</div><div class="small">'+fmt(f.size)+' · '+clockText(f.modified)+'</div></div>'
+  +'<span class="tag '+(f.unknown?'transcoded':'image')+'">'+esc(f.kind)+'</span></label>').join('');
+ $('#scanBox').innerHTML=metrics([['候选文件',d.items.length],['候选总大小',fmt(d.bytes)],['任务保护',d.protected],['来源待核对',unknown]])
+  +'<div class="card"><div class="tools"><div class="small grow">文件类型按名称识别，请核对用途。扫描结果 10 分钟内有效。</div>'
+  +(unknown?'<label><input type="checkbox" '+(scanUnknown?'checked':'')+' onchange="toggleUnknown(this.checked)">显示普通 .part / .bak</label>':'')+'</div>'
+  +(scanUnknown?'<div class="notice warn">普通文件可能属于其他应用。请逐项确认文件已经不再使用。</div>':'')
+  +'<div class="toolbar"><button class="btn ghost" onclick="selectParts()">选中本页任务断点及备份</button>'
+  +'<button class="small-link" onclick="scanSel.clear();renderScan(scanPage)">清空选择</button>'
+  +'<div class="small grow" id="scanCount"></div><button id="cleanBtn" class="btn danger" disabled onclick="cleanFiles()">清理所选</button></div>'
+  +(rows||'<div class="empty">'+(unknown?'没有匹配任务命名规则的残留文件，可展开普通文件核对。':'未发现可清理的残留文件')+'</div>')+'</div>'
+  +pager(n,items.length,scanPageSize,'renderScan');
+ updateScan();
+}
+function toggleUnknown(show){
+ scanUnknown=show;
+ if(!show)for(const f of scanData.items)if(f.unknown)scanSel.delete(f.id);
+ renderScan(1);
+}
+function selectParts(){
+ const visible=scanData.items.filter(f=>scanUnknown||!f.unknown);
+ for(const f of visible.slice((scanPage-1)*scanPageSize,scanPage*scanPageSize))if(!f.unknown)scanSel.add(f.id);
+ renderScan(scanPage);
+}
+function toggleResidue(id,checked){
+ if(checked)scanSel.add(id);else scanSel.delete(id);
+ updateScan();
+}
+function updateScan(){
+ const bytes=scanData.items.reduce((sum,f)=>sum+(scanSel.has(f.id)?f.size:0),0);
+ $('#scanCount').textContent='已选 '+scanSel.size+' 个 · '+fmt(bytes);
+ $('#cleanBtn').disabled=!scanSel.size;
+}
+async function cleanFiles(){
+ const d=scanData;
+ if(!d||!scanSel.size)return;
+ const files=d.items.filter(f=>scanSel.has(f.id)),unknown=files.filter(f=>f.unknown);
+ if(unknown.length&&!confirm('其中 '+unknown.length+' 个普通文件可能属于其他应用。已逐项核对并确认不再使用？'))return;
+ const size=fmt(files.reduce((sum,f)=>sum+f.size,0));
+ if(!confirm('永久删除所选 '+files.length+' 个文件（'+size+'）？\n保存目录 '+d.dir+'\n删除后无法恢复。'))return;
+ const seq=++scanSeq,btn=$('#scanBtn');
+ btn.disabled=true;scanData=null;$('#scanBox').innerHTML='';scanNotice('正在复核并清理所选文件…');
+ try{
+  const res=await api('api/residue/clean',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({scan:d.id,ids:files.map(f=>f.id),confirm:true,includeUnknown:unknown.length>0})});
+  if(seq!==scanSeq||page!=='residue')return;
+  await scanFiles('已清理 '+res.removed+' 个文件（'+fmt(res.bytes)+'）。'+(res.skipped?'跳过 '+res.skipped+' 个发生变化、受保护或无法删除的文件。':''));
+ }catch(e){
+  if(seq===scanSeq&&page==='residue'){btn.disabled=false;scanNotice(e.message+'，请重新扫描核对。','warn');}
+ }
+}
 function renderSettings(){
  const roots=settings.accessibleStatus||[];
  let auth;
@@ -471,6 +736,7 @@ function renderSettings(){
   :(settings.saveDir?'<div class="small">当前保存目录：'+esc(ss.path||settings.saveDir)+' · '+(ss.exists?(ss.writable?'可写':'不可写（确认授权读写并重启应用）'):'不存在（保存时自动创建）')+'</div>':'<div class="small">尚未设置保存目录</div>');
  $('#main').innerHTML='<h1>设置</h1><div class="hint">保存目录须在飞牛已授权目录内，可弹窗浏览选择，也可手动输入绝对路径。</div><div class="card"><label>飞牛已授权目录</label>'+auth
  +'<label>保存目录</label><div class="row"><div class="grow"><input id="saveDir" placeholder="/vol3/1000/4T/video/pik" value="'+esc(settings.saveDir)+'"></div><button class="btn ghost" onclick="openDirPicker()">从 NAS 选择</button></div>'+saveState+'<div id="dirs"></div>'
+ +'<div style="margin-top:16px">'+qualityPicker(settings.quality,false)+'</div>'
  +'<label>同时下载数 (1-16)</label><input id="conc" type="number" min="1" max="16" value="'+settings.concurrency+'">'
  +'<label>全局代理（可选，http:// 或 socks5://，解析与下载都走代理）</label><input id="proxy" placeholder="http://192.168.31.6:7891" value="'+esc(settings.proxy)+'">'
  +'<label>可选 PikPak 账号（非视频兜底，非必填）</label><input id="account" value="'+esc(settings.account)+'" placeholder="邮箱/手机号">'
@@ -512,10 +778,11 @@ async function newFolder(){
  catch(e){alert(e.message)}
 }
 async function saveSet(){
- try{await api('api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({saveDir:$('#saveDir').value,concurrency:+$('#conc').value,proxy:$('#proxy').value,account:$('#account').value,password:$('#password').value})});
+ try{await api('api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({quality:$('#quality').value,saveDir:$('#saveDir').value,concurrency:+$('#conc').value,proxy:$('#proxy').value,account:$('#account').value,password:$('#password').value})});
  settings=null;await loadSettings();$('#smsg').textContent='已保存';}catch(e){$('#smsg').textContent=e.message}
 }
 const q=new URLSearchParams(location.search);if(pages.some(p=>p[0]===q.get('page')))page=q.get('page');
 nav();render().then(()=>{if(q.get('picker'))openDirPicker();});
-setInterval(()=>{if(page==='tasks'||page==='history')renderTasks().catch(()=>{})},2000);
+setInterval(()=>{if(!document.hidden&&(page==='tasks'||page==='history'))renderTasks().catch(()=>{})},2000);
+setInterval(()=>{if(!document.hidden&&page==='logs'&&logID&&logLive)loadLogs(true)},5000);
 </script></body></html>`

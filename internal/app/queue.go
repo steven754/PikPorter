@@ -28,6 +28,9 @@ func (a *App) schedule() {
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		t.Status = "downloading"
+		t.meter = speedMeter{}
+		t.startLocked()
+		a.taskVersion++
 		t.Error, t.Note, t.Speed = "", "", 0
 		a.cancels[t.ID] = cancel
 		a.activePaths[target] = true
@@ -43,12 +46,16 @@ func (a *App) runTask(ctx context.Context, t *Task, target string) {
 	// 退出期间用户可能已经暂停、取消、删除或重新排队。旧请求不能覆盖这些操作。
 	if ctx.Err() == nil && t.Status == "downloading" {
 		if err != nil {
-			t.Status, t.Error = "failed", err.Error()
+			t.Status, t.Error = "failed", safeError(err.Error())
+			t.eventLocked("failed", failureReason(t.Error))
 		} else {
+			t.sampleLocked(time.Now(), true)
 			t.Status, t.FinishedAt = "completed", time.Now().Unix()
+			t.eventLocked("completed", "下载完成，文件已保存")
 		}
 	}
 	t.Speed, t.Note = 0, ""
+	a.taskVersion++
 	a.cancels[t.ID]()
 	delete(a.cancels, t.ID)
 	delete(a.activePaths, target)
@@ -72,6 +79,13 @@ func (a *App) stopLocked(t *Task, status string) {
 	if cancel := a.cancels[t.ID]; cancel != nil {
 		cancel()
 	}
+	if t.Status != status {
+		if status == "paused" {
+			t.eventLocked("pause", "手动暂停")
+		} else {
+			t.eventLocked("cancel", "已取消，保留断点")
+		}
+	}
 	t.Status, t.Note, t.Speed = status, "", 0
 }
 
@@ -91,6 +105,7 @@ func (a *App) retryLocked(t *Task, idx targetIndex) string {
 	} else {
 		idx.isolatePart(t)
 	}
+	t.eventLocked("retry", "继续或重试，已加入队列")
 	t.Status, t.Error, t.Note, t.Speed, t.FinishedAt = "queued", "", "", 0, 0
 	return ""
 }

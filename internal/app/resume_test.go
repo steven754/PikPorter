@@ -54,6 +54,15 @@ func TestInvalidDownloadResponse(t *testing.T) {
 	}
 }
 
+// 单区间测试与实际连续下载共用同一套目录预检和写入逻辑。
+func (a *App) downloadOnce(ctx context.Context, client *http.Client, t *Task, link string, refreshed bool) error {
+	target, err := a.prepareDownload(t)
+	if err != nil {
+		return err
+	}
+	return a.downloadRange(ctx, client, t, target, link, refreshed)
+}
+
 func TestTranscodedResume(t *testing.T) {
 	a, err := New(t.TempDir())
 	if err != nil {

@@ -81,7 +81,17 @@ func (t *Task) expectedSize() int64 {
 }
 
 func (a *App) selectVariant(t *Task, transcoded bool) error {
+	if transcoded && t.policy() == qualityOriginal {
+		return errNoOriginal
+	}
 	if t.Transcoded == transcoded {
+		a.mu.Lock()
+		if !t.Resolved {
+			t.Resolved = true
+			t.logVariantLocked()
+			a.taskVersion++
+		}
+		a.mu.Unlock()
 		return nil
 	}
 	// 新直链切换原画/转码时，即使字节数相同也不能混用断点。
@@ -90,7 +100,9 @@ func (a *App) selectVariant(t *Task, transcoded bool) error {
 	}
 	a.mu.Lock()
 	t.SourceSize = t.sourceSize()
-	t.Size, t.Transcoded = t.SourceSize, transcoded
+	t.Size, t.Transcoded, t.Resolved = t.SourceSize, transcoded, true
+	t.logVariantLocked()
+	a.taskVersion++
 	a.mu.Unlock()
 	a.saveTasks()
 	return nil
