@@ -175,7 +175,7 @@ type taskDisk struct {
 	PassCode  string `json:"passCode,omitempty"`
 }
 
-func (a *App) saveTasks() {
+func (a *App) saveTasks() error {
 	// 先串行化保存，再取快照，防止旧快照后写覆盖新状态。
 	a.saveMu.Lock()
 	defer a.saveMu.Unlock()
@@ -188,7 +188,22 @@ func (a *App) saveTasks() {
 	a.mu.Unlock()
 	if err := writeJSONFile(filepath.Join(a.dataDir, "tasks.json"), disk); err != nil {
 		log.Printf("保存下载任务失败: %v", err)
+		return err
 	}
+	return nil
+}
+
+// 内存队列已更新，保存失败也要继续调度，同时告知调用方重启后可能恢复旧记录。
+func (a *App) saveTaskAction(w http.ResponseWriter, schedule bool) bool {
+	err := a.saveTasks()
+	if schedule {
+		a.schedule()
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, errors.New("任务已更新，但未能保存到磁盘，重启后可能恢复旧记录。请检查应用数据目录的空间和权限"))
+		return false
+	}
+	return true
 }
 
 func (a *App) encrypt(s string) string {
@@ -897,7 +912,7 @@ func (a *App) backfillPassCode(shareID, passCode, passToken string, items []pars
 // ---- 下载去重 ----
 // 同一保存目标（保存目录+相对路径）+同大小只下一次：新建时已有
 // 下载中/排队/已暂停/已完成任务则跳过；目标文件已存在且大小一致
-// 直接标完成不重下；重试时与已完成重复的旧任务自动标完成。
+// 直接标完成不重下。重试时仅清理有另一条可靠记录的重复失败项。
 // 转码版完成任务的 Size 已更新为转码实际大小，与原画大小不同，
 // 同目标且任一为转码版时也视为同一文件，避免重复下载。
 func taskTargetPath(saveDir, rel string) (string, bool) {
@@ -977,24 +992,53 @@ func markTaskCompletedLocked(t *Task) {
 	}
 }
 
-// dedupOnRetryLocked 重试前去重（调用方持 a.mu）：与已完成任务重复、
-// 或目标文件已存在大小一致 → 标完成返回 "completed"；与下载中/排队
-// 任务重复 → 不重下返回 "skipped"；否则返回 "" 可正常重试。
+// 相同的保存路径和大小可以用来避免并发写入，但自动删除还需排除
+// 来源冲突。旧版转码记录可能没有原始大小，此时还必须能确认文件身份。
+func sameRetrySource(t, other *Task) bool {
+	shareID := func(x *Task) string {
+		if x.ShareID != "" || x.Source == "" {
+			return x.ShareID
+		}
+		id, _, _, _ := parseShareURL(x.Source)
+		return id
+	}
+	a, b := shareID(t), shareID(other)
+	if (a != "" && b != "" && a != b) || (t.FileID != "" && other.FileID != "" && t.FileID != other.FileID) {
+		return false
+	}
+	if x, y := t.sourceSize(), other.sourceSize(); x > 0 && y > 0 {
+		return x == y
+	}
+	return a != "" && a == b && t.FileID != "" && t.FileID == other.FileID
+}
+
+// 调用方持 a.mu。返回 removed 时只从任务列表移除当前失败记录，
+// 不能调用取消下载或清理文件的逻辑，另一任务可能正使用同一断点。
 func (idx targetIndex) dedupOnRetryLocked(t *Task) string {
-	if dup := idx.duplicate(t, "completed"); dup != nil {
+	dup := idx.duplicate(t, "completed")
+	if dup == nil {
+		dup = idx.duplicate(t, "downloading", "queued")
+	}
+	if dup != nil && t.Status == "failed" {
+		if sameRetrySource(t, dup) {
+			return "removed"
+		}
+		return "skipped"
+	}
+	if dup != nil && dup.Status == "completed" {
 		t.SavedAs = dup.SavedAs
 		if dup.Size > 0 && (t.Transcoded || dup.Transcoded) {
-			// 转码版以已完成实际大小为准，进度显示 100%
 			t.Size, t.Transcoded = dup.Size, dup.Transcoded
 		}
 		markTaskCompletedLocked(t)
 		return "completed"
 	}
+	// 磁盘已有文件但没有其他完成记录时，保留这条下载历史。
 	if completeFileOnDisk(t.SaveDir, t.savedPath(), t.Size) {
 		markTaskCompletedLocked(t)
 		return "completed"
 	}
-	if dup := idx.duplicate(t, "downloading", "queued"); dup != nil {
+	if dup != nil {
 		return "skipped"
 	}
 	return ""
@@ -1094,61 +1138,61 @@ func (a *App) handleBatchTasks(w http.ResponseWriter, r *http.Request) {
 		want[id] = true
 	}
 	n, skipped, alreadyDone := 0, 0, 0
+	removed := make(map[*Task]bool)
 	a.mu.Lock()
-	if req.Action == "delete" {
-		kept := make([]*Task, 0, len(a.tasks))
+	switch req.Action {
+	case "delete":
+		a.tasks = slices.DeleteFunc(a.tasks, func(t *Task) bool {
+			if !want[t.ID] {
+				return false
+			}
+			a.stopLocked(t, "cancelled")
+			n++
+			return true
+		})
+	case "cancel":
 		for _, t := range a.tasks {
-			if want[t.ID] {
+			if want[t.ID] && t.Status != "completed" && t.Status != "cancelled" {
 				a.stopLocked(t, "cancelled")
 				n++
-				continue
 			}
-			kept = append(kept, t)
 		}
-		a.tasks = kept
-	} else {
-		var idx targetIndex
-		if all || req.Action == "retry" {
-			idx = a.targetsLocked()
+	case "retry", "startAll":
+		idx := a.targetsLocked()
+		// 先恢复已暂停的任务，让同批次的失败副本命中它，与列表顺序无关。
+		statuses := []string{"paused", "failed"}
+		if !all {
+			statuses = append(statuses, "cancelled")
 		}
-		for _, t := range a.tasks {
-			if all {
-				if t.Status != "paused" && t.Status != "failed" {
-					continue
-				}
-			} else if !want[t.ID] {
-				continue
-			}
-			switch req.Action {
-			case "retry", "startAll":
-				if t.Status != "failed" && t.Status != "paused" && t.Status != "cancelled" {
+		for _, status := range statuses {
+			for _, t := range a.tasks {
+				if t.Status != status || (!all && !want[t.ID]) {
 					continue
 				}
 				switch a.retryLocked(t, idx) {
 				case "completed":
 					alreadyDone++
 					skipped++
+				case "removed":
+					removed[t] = true
+					skipped++
 				case "skipped":
 					skipped++
 				default:
 					n++
 				}
-			case "cancel":
-				if t.Status != "completed" && t.Status != "cancelled" {
-					a.stopLocked(t, "cancelled")
-					n++
-				}
 			}
+		}
+		if len(removed) > 0 {
+			a.tasks = slices.DeleteFunc(a.tasks, func(t *Task) bool { return removed[t] })
 		}
 	}
 	a.mu.Unlock()
-	if n+alreadyDone > 0 {
-		a.saveTasks()
+	enqueue := n > 0 && (all || req.Action == "retry")
+	if n+alreadyDone+len(removed) > 0 && !a.saveTaskAction(w, enqueue) {
+		return
 	}
-	if n > 0 && (all || req.Action == "retry") {
-		a.schedule()
-	}
-	writeJSON(w, map[string]any{"ok": true, "count": n, "skipped": skipped, "alreadyDone": alreadyDone})
+	writeJSON(w, map[string]any{"ok": true, "count": n, "skipped": skipped, "alreadyDone": alreadyDone, "removed": len(removed)})
 }
 
 func (a *App) handleTaskAction(w http.ResponseWriter, r *http.Request, rest string) {
@@ -1185,18 +1229,21 @@ func (a *App) handleTaskAction(w http.ResponseWriter, r *http.Request, rest stri
 		}
 	case "retry", "start":
 		dedup = a.retryLocked(t, a.targetsLocked())
+		if dedup == "removed" {
+			a.tasks = slices.Delete(a.tasks, index, index+1)
+		}
 	case "delete":
 		a.stopLocked(t, "cancelled")
-		a.tasks = append(a.tasks[:index], a.tasks[index+1:]...)
+		a.tasks = slices.Delete(a.tasks, index, index+1)
 	default:
 		a.mu.Unlock()
 		writeErr(w, 400, fmt.Errorf("未知操作"))
 		return
 	}
 	a.mu.Unlock()
-	a.saveTasks()
-	if (action == "retry" || action == "start") && dedup == "" {
-		a.schedule()
+	enqueue := (action == "retry" || action == "start") && dedup == ""
+	if !a.saveTaskAction(w, enqueue) {
+		return
 	}
 	writeJSON(w, map[string]any{"ok": true, "dedup": dedup})
 }

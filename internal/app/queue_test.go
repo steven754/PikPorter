@@ -29,27 +29,31 @@ func TestStartAll(t *testing.T) {
 	for _, status := range []string{"paused", "failed", "cancelled", "completed", "queued", "downloading"} {
 		a.tasks = append(a.tasks, &Task{ID: status, Status: status, SaveDir: save, Path: status, Size: 10, Done: 3})
 	}
-	a.tasks[1].Error = "old error"
+	a.tasks[0].Error = "old error"
 	a.tasks = append(a.tasks,
-		&Task{ID: "dup", Status: "paused", SaveDir: save, Path: "./failed", Size: 10},
+		&Task{ID: "dup", Status: "paused", SaveDir: save, Path: "./failed", Size: 10, Done: 3},
 		&Task{ID: "disk", Status: "failed", SaveDir: save, Path: "exists", Size: 3},
-		&Task{ID: "missing", Status: "failed", SaveDir: save, Path: "completed", Size: 10},
+		&Task{ID: "missing", Status: "failed", SaveDir: save, Path: "completed", Size: 10, Done: 3, Error: "old error"},
 	)
 	if err := os.WriteFile(filepath.Join(save, "exists"), []byte("abc"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	// 即使界面勾选了某一条，全部开始仍按当前服务端状态处理。
 	r := taskRequest(a, "POST", "/batch", `{"action":"startAll","ids":["cancelled"]}`)
-	var result struct{ Count, Skipped, AlreadyDone int }
-	if r.Code != 200 || json.Unmarshal(r.Body.Bytes(), &result) != nil || result.Count != 3 || result.Skipped != 2 || result.AlreadyDone != 1 {
+	var result struct{ Count, Skipped, AlreadyDone, Removed int }
+	if r.Code != 200 || json.Unmarshal(r.Body.Bytes(), &result) != nil || result.Count != 3 || result.Skipped != 2 || result.AlreadyDone != 1 || result.Removed != 1 {
 		t.Fatalf("startAll: %d %s", r.Code, r.Body)
 	}
-	for i, want := range []string{"queued", "queued", "cancelled", "completed", "queued", "downloading", "paused", "completed", "queued"} {
+	// 即使失败记录在前，也要保留并启动后面的暂停任务。
+	if len(a.tasks) != 8 || a.tasks[5].ID != "dup" {
+		t.Fatalf("wrong survivor: %s", taskRequest(a, "GET", "", "").Body)
+	}
+	for i, want := range []string{"queued", "cancelled", "completed", "queued", "downloading", "queued", "completed", "queued"} {
 		if got := a.tasks[i].Status; got != want {
 			t.Errorf("%s status = %s, want %s", a.tasks[i].ID, got, want)
 		}
 	}
-	if a.tasks[1].Error != "" || a.tasks[1].Done != 3 || a.tasks[7].Done != 3 {
+	if a.tasks[0].Error != "" || a.tasks[5].Done != 3 || a.tasks[6].Done != 3 || a.tasks[7].Error != "" || a.tasks[7].Done != 3 {
 		t.Fatal("retry lost the checkpoint or did not clear an old error")
 	}
 	r = taskRequest(a, "POST", "/batch", `{"action":"startAll"}`)
@@ -64,17 +68,17 @@ func TestStartAll(t *testing.T) {
 	for _, path := range []string{"/completed/pause", "/completed/cancel", "/completed/retry", "/downloading/start", "/queued/retry"} {
 		taskRequest(a, "POST", path, "")
 	}
-	if a.tasks[3].Status != "completed" || a.tasks[4].Status != "queued" || a.tasks[5].Status != "downloading" {
+	if a.tasks[2].Status != "completed" || a.tasks[3].Status != "queued" || a.tasks[4].Status != "downloading" {
 		t.Fatal("invalid single-task transition")
 	}
-	if r := taskRequest(a, "GET", "/queued/delete", ""); r.Code == 200 || len(a.tasks) != 9 {
+	if r := taskRequest(a, "GET", "/queued/delete", ""); r.Code == 200 || len(a.tasks) != 8 {
 		t.Fatal("GET must not mutate tasks")
 	}
 	reopened, err := New(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if reopened.tasks[0].Status != "paused" || reopened.tasks[1].Done != 3 || reopened.tasks[5].Status != "paused" || reopened.tasks[7].Status != "completed" {
+	if len(reopened.tasks) != 8 || reopened.tasks[0].Status != "paused" || reopened.tasks[5].Done != 3 || reopened.tasks[5].Status != "paused" || reopened.tasks[6].Status != "completed" {
 		t.Fatal("unexpected queue after restart")
 	}
 	for _, want := range []string{`id="startAll"`, "全部开始", "startCount", "a==='startAll'"} {
@@ -253,5 +257,137 @@ func TestDamagedStatePreserved(t *testing.T) {
 		if contents, err := os.ReadFile(path); err != nil || string(contents) != "{" {
 			t.Fatalf("overwritten %s: %v", name, err)
 		}
+	}
+}
+
+func TestBatchRetryCleansOnlyRepeatedFailures(t *testing.T) {
+	a, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.set.Concurrency = 0
+	save := t.TempDir()
+	var ids []string
+	// 25 条失败对应 20 个文件，另有 4 条不在重试范围的暂停任务。
+	for i := 0; i < 25; i++ {
+		id, file := fmt.Sprint(i), fmt.Sprint(i%20)
+		a.tasks = append(a.tasks, &Task{ID: id, Status: "failed", Path: file, Size: 100, SaveDir: save, ShareID: "share", FileID: file})
+		ids = append(ids, id)
+	}
+	for i := 0; i < 4; i++ {
+		id := fmt.Sprintf("pause%d", i)
+		a.tasks = append(a.tasks, &Task{ID: id, Status: "paused", Path: id, Size: 100, SaveDir: save})
+	}
+	body, _ := json.Marshal(map[string]any{"action": "retry", "ids": ids})
+	for attempt := 0; attempt <= 1; attempt++ {
+		rec := taskRequest(a, "POST", "/batch", string(body))
+		var result struct{ Count, Skipped, Removed int }
+		if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &result) != nil {
+			t.Fatal(rec.Body)
+		}
+		if attempt == 0 && (result.Count != 20 || result.Removed != 5 || result.Skipped != 5) ||
+			attempt == 1 && (result.Count+result.Skipped+result.Removed != 0) {
+			t.Fatalf("attempt %d: %s", attempt, rec.Body)
+		}
+		seen := map[string]bool{}
+		for _, task := range a.tasks {
+			if seen[task.Path] || (task.Status != "queued" && task.Status != "paused") {
+				t.Fatalf("unexpected survivor: %+v", task)
+			}
+			seen[task.Path] = true
+		}
+		if len(seen) != 24 {
+			t.Fatalf("got %d tasks", len(seen))
+		}
+	}
+}
+
+func TestRetryCleanupOnlyPersists(t *testing.T) {
+	a, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.set.Concurrency = 0
+	save := t.TempDir()
+	part := filepath.Join(save, "a.part")
+	if err := os.WriteFile(part, []byte("part"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	live := &Task{ID: "live", Path: "a", SaveDir: save, Size: 10, Done: 4, Status: "downloading"}
+	a.tasks = []*Task{live}
+	for _, id := range []string{"batch", "single", "unselected"} {
+		a.tasks = append(a.tasks, &Task{ID: id, Path: "./a", SaveDir: save, Size: 10, Status: "failed"})
+	}
+	a.saveTasks()
+	r := taskRequest(a, "POST", "/batch", `{"action":"retry","ids":["batch","batch"]}`)
+	reopened, err := New(a.dataDir)
+	if err != nil || !strings.Contains(r.Body.String(), `"removed":1`) || len(reopened.tasks) != 3 || reopened.tasks[1].ID != "single" {
+		t.Fatalf("cleanup-only batch not persisted: %s %v", r.Body, err)
+	}
+	r = taskRequest(a, "POST", "/single/retry", "")
+	reopened, err = New(a.dataDir)
+	if err != nil || !strings.Contains(r.Body.String(), `"dedup":"removed"`) || len(reopened.tasks) != 2 || reopened.tasks[1].ID != "unselected" || reopened.tasks[1].Status != "failed" {
+		t.Fatalf("single retry changed wrong record: %s %v", r.Body, err)
+	}
+	if b, err := os.ReadFile(part); err != nil || string(b) != "part" || live.Status != "downloading" || live.Done != 4 {
+		t.Fatalf("active checkpoint changed: %q %+v %v", b, live, err)
+	}
+}
+
+func TestRetryKeepsUnconfirmedDuplicates(t *testing.T) {
+	a, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.set.Concurrency = 0
+	save := t.TempDir()
+	live := &Task{ID: "live", Path: "a", Status: "queued", SaveDir: save, Size: 100, ShareID: "share-A", FileID: "file"}
+	a.tasks = []*Task{live}
+	for _, task := range []*Task{
+		{ID: "different-file", Size: 100, FileID: "other", ShareID: "share-A"},
+		{ID: "different-share", Size: 100, FileID: "file", Source: "https://mypikpak.com/s/share-B"},
+		{ID: "unknown", Size: 30, Transcoded: true},
+		{ID: "paused", Size: 100, Status: "paused"},
+		{ID: "cancelled", Size: 100, Status: "cancelled"},
+	} {
+		task.Path, task.SaveDir = "a", save
+		if task.Status == "" {
+			task.Status = "failed"
+		}
+		a.tasks = append(a.tasks, task)
+	}
+	a.tasks = append(a.tasks,
+		&Task{ID: "smaller", Path: "a", SaveDir: save, Status: "failed", Size: 50},
+		&Task{ID: "elsewhere", Path: "a", SaveDir: t.TempDir(), Status: "failed", Size: 100},
+		&Task{ID: "variant", Path: "a", SaveDir: save, Status: "failed", Size: 30, Transcoded: true, SourceSize: 100, ShareID: "share-A", FileID: "file"},
+	)
+	r := taskRequest(a, "POST", "/batch", `{"action":"retry","ids":["different-file","different-share","unknown","paused","cancelled","smaller","elsewhere","variant"]}`)
+	if r.Code != 200 || !strings.Contains(r.Body.String(), `"removed":1`) || len(a.tasks) != 8 {
+		t.Fatal(r.Body)
+	}
+	for i, status := range []string{"queued", "failed", "failed", "failed", "paused", "cancelled", "queued", "queued"} {
+		if a.tasks[i].Status != status {
+			t.Fatalf("task %s: %s, want %s", a.tasks[i].ID, a.tasks[i].Status, status)
+		}
+	}
+}
+
+func TestRetryCleanupReportsSaveFailure(t *testing.T) {
+	a, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.set.Concurrency = 0
+	save := t.TempDir()
+	// 用临时目录模拟无法替换 tasks.json 的情况。
+	if err := os.Mkdir(filepath.Join(a.dataDir, "tasks.json"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, status := range []string{"queued", "failed"} {
+		a.tasks = append(a.tasks, &Task{ID: status, Status: status, SaveDir: save, Path: "clip", Size: 16})
+	}
+	r := taskRequest(a, "POST", "/batch", `{"action":"startAll"}`)
+	if r.Code != http.StatusInternalServerError || !strings.Contains(r.Body.String(), "未能保存") {
+		t.Fatalf("reported successful cleanup: %d %s", r.Code, r.Body)
 	}
 }

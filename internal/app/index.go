@@ -317,6 +317,10 @@ async function renderTasks(){
  const seq=++taskLoad,d=await api('api/tasks');
  if(page!==view||seq<taskApplied)return;
  taskApplied=seq;tasks=d.tasks||[];
+ if(taskSel.size){
+  const existing=new Set(tasks.map(t=>t.id));
+  for(const id of taskSel)if(!existing.has(id))taskSel.delete(id);
+ }
  const list=page==='history'?tasks.filter(t=>t.status==='completed'):tasks;
  // 结构签名（任务集合+状态+错误）不变时只增量更新进度文本/进度条，
  // 不替换 DOM 节点，轮询不会吞掉手机点击
@@ -366,6 +370,15 @@ function updateBatchBar(list){
  d.textContent='批量删除记录'+(sel?' ('+sel+')':'');d.disabled=batchPending||!sel;
  n.textContent=sel?'已选 '+sel+' 个':'未选时重试全部失败';
 }
+function retryResult(d){
+ const removed=d.removed||0,done=d.alreadyDone||0,kept=(d.skipped||0)-removed-done;
+ const parts=[];
+ if(d.count)parts.push('已加入队列 '+d.count+' 个');
+ if(removed)parts.push('已清理 '+removed+' 条重复失败记录');
+ if(done)parts.push('已确认下载完成 '+done+' 个');
+ if(kept>0)parts.push('已保留 '+kept+' 条同名记录，请核对');
+ return parts.join('，')||'没有需要启动的任务';
+}
 let batchPending=false;
 async function batchAct(btn,a){
  if(batchPending)return;
@@ -379,11 +392,14 @@ async function batchAct(btn,a){
  if(a==='cancel'&&!confirm('取消选中的 '+ids.length+' 个任务？断点保留。'))return;
  batchPending=true;startResult='';updateBatchBar(tasks);btn.textContent='处理中…';
  try{const d=await api('api/tasks/batch',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(all?{action:a}:{action:a,ids})});
-  if(a==='delete'||a==='cancel')ids.forEach(id=>taskSel.delete(id));
-  const result=(all?'已加入队列 ':'已处理 ')+(d.count||0)+' 个'+(d.skipped?'，跳过重复 '+d.skipped+' 个'+(d.alreadyDone?'（其中 '+d.alreadyDone+' 个已下载完成）':'') :'');
-  if(all&&page==='tasks')startResult=result;
+  if(!d.ok)throw new Error('未收到有效回执，请刷新任务列表核对');
+  if(!all)ids.forEach(id=>taskSel.delete(id));
+  if(page==='tasks'){
+   if(all||a==='retry')startResult=retryResult(d);
+   else startResult=a==='delete'?'已删除 '+d.count+' 条记录':'已取消 '+d.count+' 个任务';
+  }
   taskSig='';await renderTasks();
-  if(!all)alert(result);}
+ }
  catch(e){alert(e.message);}
  finally{batchPending=false;updateBatchBar(tasks);}
 }
@@ -393,7 +409,17 @@ async function act(btn,id,a){
  if(actPending.has(key))return; // 防重复提交
  actPending.add(key);
  if(btn){btn.disabled=true;btn.dataset.label=btn.textContent;btn.textContent='处理中…';}
- try{await api('api/tasks/'+id+'/'+a,{method:'POST'});taskSig='';startResult='';await renderTasks();}
+ try{
+  const d=await api('api/tasks/'+id+'/'+a,{method:'POST'});
+  taskSig='';startResult='';
+  if(a==='retry'&&page==='tasks'){
+   taskSel.delete(id);
+   if(d.dedup==='removed')startResult=retryResult({removed:1});
+   else if(d.dedup==='completed')startResult=retryResult({alreadyDone:1});
+   else if(d.dedup==='skipped')startResult='任务未启动，请核对当前状态和同名任务';
+  }
+  await renderTasks();
+ }
  catch(e){alert(e.message);if(btn){btn.disabled=false;btn.textContent=btn.dataset.label||btn.textContent;}}
  finally{actPending.delete(key);}
 }

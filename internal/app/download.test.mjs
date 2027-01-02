@@ -76,3 +76,43 @@ test('超时后恢复按钮，提示核对任务，不自动重发', async () =>
   assert.equal(ui.requests.length, 1);
   assert.equal(ui.result(), undefined);
 });
+
+test('批量重试和单条重试在页内显示清理结果，清除过期勾选且不弹窗', async () => {
+  const elements = Object.fromEntries(['main','startAll','startCount','startResult','batchRetry','batchCancel','batchDelete','selCount']
+    .map(key => ['#'+key, {}]));
+  const alerts = [], sent = [];
+  let rows = Array.from({length: 25}, (_, n) => ({id: String(n), status:'failed'}));
+  const env = {
+    location: {pathname:'/'}, alert: message => alerts.push(message),
+    document: {querySelector:key => elements[key], addEventListener() {}},
+    async fetch(url, options) {
+      if (!options) return {ok:true, json: async () => ({tasks:rows})};
+      if (url === '/api/tasks/batch') {
+        sent.push(JSON.parse(options.body));
+        rows = rows.slice(0,20).map(t=>({...t, status:'queued'}));
+        return {ok:true, json: async () => ({ok:true, count:20, skipped:5, removed:5})};
+      }
+      assert.equal(url, '/api/tasks/extra/retry');
+      rows.pop();
+      return {ok:true, json: async () => ({ok:true, dedup:'removed'})};
+    },
+  };
+  runInNewContext(script + '\npage="tasks"; this.selected=taskSel;', env);
+  await env.renderTasks();
+  rows.forEach(t=>env.toggleSel(t.id,true));
+  await env.batchAct(elements['#batchRetry'],'retry');
+  assert.equal(sent[0].ids.length,25);
+  assert.equal(env.selected.size,0);
+  assert.equal(elements['#startResult'].textContent,'已加入队列 20 个，已清理 5 条重复失败记录');
+  assert.equal(elements['#batchRetry'].disabled,true);
+  assert.equal(elements['#startAll'].disabled,true);
+  rows.push({id:'extra',status:'failed'});
+  await env.renderTasks();
+  assert.equal(elements['#batchRetry'].disabled,false);
+  await env.act(null,'extra','retry');
+  assert.equal(elements['#startResult'].textContent,'已清理 1 条重复失败记录');
+  assert.equal(elements['#batchRetry'].disabled,true);
+  assert.deepEqual(alerts,[]);
+  assert.equal(env.retryResult({count:0, skipped:3, removed:1, alreadyDone:1}),
+    '已清理 1 条重复失败记录，已确认下载完成 1 个，已保留 1 条同名记录，请核对');
+});

@@ -854,7 +854,7 @@ func TestPassCodeBackfillAndPersist(t *testing.T) {
 }
 
 // 下载去重：新建同路径+大小已有下载中/排队/已完成不重复建并报跳过数；
-// 文件已存在大小一致直接标完成；批量重试与已完成重复的旧任务标完成不重下。
+// 文件已存在大小一致直接标完成；批量重试清理已有任务的重复失败记录。
 func TestDownloadDedup(t *testing.T) {
 	dir := t.TempDir()
 	save := filepath.Join(dir, "save")
@@ -913,7 +913,7 @@ func TestDownloadDedup(t *testing.T) {
 	if ondiskDone != 1 || cCount != 1 {
 		t.Fatalf("ondiskDone=%d cCount=%d tasks=%+v", ondiskDone, cCount, a.tasks)
 	}
-	// 批量重试旧失败：dup-done 与 ondisk 标完成，dup-queued 跳过仍失败
+	// 批量重试的三个失败项都有对应的排队或已完成记录，不新增重复历史。
 	rec = httptest.NewRecorder()
 	a.handleBatchTasks(rec, httptest.NewRequest("POST", "/api/tasks/batch",
 		strings.NewReader(`{"action":"retry","ids":["old-failed-dup-done","old-failed-ondisk","old-failed-dup-queued"]}`)))
@@ -921,21 +921,23 @@ func TestDownloadDedup(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
-	if resp["count"] != float64(0) || resp["skipped"] != float64(3) || resp["alreadyDone"] != float64(2) {
+	if resp["count"] != float64(0) || resp["skipped"] != float64(3) || resp["alreadyDone"] != float64(0) || resp["removed"] != float64(3) {
 		t.Fatalf("batch dedup counts: %v", resp)
 	}
 	byID := map[string]*Task{}
 	for _, tk := range a.tasks {
 		byID[tk.ID] = tk
 	}
-	if byID["old-failed-dup-done"].Status != "completed" || byID["old-failed-dup-done"].Done != 200 {
-		t.Fatalf("dup-done not marked completed: %+v", byID["old-failed-dup-done"])
+	for _, id := range []string{"old-failed-dup-done", "old-failed-ondisk", "old-failed-dup-queued"} {
+		if byID[id] != nil {
+			t.Fatalf("duplicate failure retained: %s", id)
+		}
 	}
-	if byID["old-failed-ondisk"].Status != "completed" {
-		t.Fatalf("ondisk not marked completed: %+v", byID["old-failed-ondisk"])
+	if len(a.tasks) != 5 || byID["q1"].Status != "queued" || byID["done1"].Status != "completed" || byID["diff-size"].Status != "failed" {
+		t.Fatalf("wrong survivors: %+v", byID)
 	}
-	if byID["old-failed-dup-queued"].Status != "failed" {
-		t.Fatalf("dup-queued must stay failed (skipped): %+v", byID["old-failed-dup-queued"])
+	if b, err := os.ReadFile(filepath.Join(save, "9.4", "b.mp4")); err != nil || len(b) != 200 {
+		t.Fatalf("completed file changed: %v", err)
 	}
 	if !strings.Contains(indexHTML, "跳过重复") {
 		t.Fatal("dedup skip hint missing in frontend")
