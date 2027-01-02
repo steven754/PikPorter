@@ -691,7 +691,10 @@ func TestDownloadStallWatchdog(t *testing.T) {
 		if end > len(data) {
 			end = len(data)
 		}
-		_, _ = w.Write(data[off:end])
+		// 首次推进后挂起，后续续传只发送响应头，验证连续无进展的上限。
+		if off == 0 {
+			_, _ = w.Write(data[off:end])
+		}
 		if f, ok := w.(http.Flusher); ok {
 			f.Flush()
 		}
@@ -783,8 +786,8 @@ func TestPassCodeBackfillAndPersist(t *testing.T) {
 		{ID: "old1", Name: "a.mp4", Path: "9.4/a.mp4", Size: 100, Status: "paused",
 			Source: "https://mypikpak.com/s/shareY",
 			Error:  "分享需要提取码或提取码错误，请填写提取码后重试"},
-		// 同路径+同大小、无分享身份（更老的任务）
-		{ID: "old2", Name: "b.mp4", Path: "9.4/b.mp4", Size: 200, Status: "failed",
+		// 只有原链接的旧任务，允许在同一根目录内补齐身份。
+		{ID: "old2", Name: "b.mp4", Path: "9.4/b.mp4", Size: 200, Status: "failed", Source: "https://mypikpak.com/s/shareY",
 			Error: "旧任务未保存提取码，无法自动恢复"},
 		// 别的分享同名路径：不得误配
 		{ID: "other", Name: "a.mp4", Path: "9.4/a.mp4", Size: 100, Status: "failed",
@@ -802,7 +805,7 @@ func TestPassCodeBackfillAndPersist(t *testing.T) {
 		{ID: "fileB", Name: "b.mp4", Path: "9.4/b.mp4", Size: 200},
 		{ID: "fileC", Name: "c.mp4", Path: "9.4/c.mp4", Size: 300},
 	}
-	if n := a.backfillPassCode("shareY", "gd32", "pt-fresh", items); n != 3 {
+	if n := a.backfillPassCode("shareY", "", "gd32", "pt-fresh", items); n != 3 {
 		t.Fatalf("backfilled=%d want 3 (old1,old2,new1 token refresh)", n)
 	}
 	byID := map[string]*Task{}
@@ -823,7 +826,7 @@ func TestPassCodeBackfillAndPersist(t *testing.T) {
 		t.Fatalf("completed must be untouched: %+v", byID["done"])
 	}
 	// 无提取码解析不回填
-	if n := a.backfillPassCode("shareY", "", "pt-x", items); n != 0 {
+	if n := a.backfillPassCode("shareY", "", "", "pt-x", items); n != 0 {
 		t.Fatalf("empty passcode backfilled %d", n)
 	}
 	// API JSON 不暴露提取码
@@ -853,15 +856,15 @@ func TestPassCodeBackfillAndPersist(t *testing.T) {
 	}
 }
 
-// 下载去重：新建同路径+大小已有下载中/排队/已完成不重复建并报跳过数；
-// 文件已存在大小一致直接标完成；批量重试清理已有任务的重复失败记录。
+// 确认来源后跳过排队和已完成的任务、复用失败任务。没有完成记录的
+// 同大小文件不能直接标完成。批量重试只清理有明确来源的重复失败记录。
 func TestDownloadDedup(t *testing.T) {
 	dir := t.TempDir()
 	save := filepath.Join(dir, "save")
 	if err := os.MkdirAll(filepath.Join(save, "9.4"), 0755); err != nil {
 		t.Fatal(err)
 	}
-	// 已存在完整文件（无任务记录）
+	// 同名同大小的文件（无已完成记录）
 	if err := os.WriteFile(filepath.Join(save, "9.4", "ondisk.mp4"), make([]byte, 500), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -879,13 +882,17 @@ func TestDownloadDedup(t *testing.T) {
 		{ID: "done1", Path: "9.4/b.mp4", Size: 200, Status: "completed", Done: 200, SaveDir: save},
 		{ID: "old-failed-dup-done", Path: "9.4/b.mp4", Size: 200, Status: "failed", SaveDir: save,
 			Error: "分享需要提取码或提取码错误"},
+		{ID: "reuse-ondisk", Path: "9.4/ondisk.mp4", Size: 500, Status: "failed", SaveDir: save},
 		{ID: "old-failed-ondisk", Path: "9.4/ondisk.mp4", Size: 500, Status: "failed", SaveDir: save},
 		{ID: "old-failed-dup-queued", Path: "9.4/a.mp4", Size: 100, Status: "failed", SaveDir: save},
 		// 同路径不同大小：不是重复
 		{ID: "diff-size", Path: "9.4/a.mp4", Size: 999, Status: "failed", SaveDir: save},
 	}
-	// 新建：a 重复排队、b 重复已完成、ondisk 文件已存在、c 新建、c 本次内重复
-	body := `{"shareId":"","items":[` +
+	for i, file := range []string{"f1", "f2", "f2", "f3", "f3", "f1", "f1"} {
+		a.tasks[i].ShareID, a.tasks[i].FileID = "share", file
+	}
+	// 新建：a 重复排队、b 重复已完成、ondisk 复用失败记录、c 新建、c 本次内重复
+	body := `{"shareId":"share","items":[` +
 		`{"id":"f1","name":"a.mp4","path":"9.4/a.mp4","size":100},` +
 		`{"id":"f2","name":"b.mp4","path":"9.4/b.mp4","size":200},` +
 		`{"id":"f3","name":"ondisk.mp4","path":"9.4/ondisk.mp4","size":500},` +
@@ -897,23 +904,22 @@ func TestDownloadDedup(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("create resp %s: %v", rec.Body.String(), err)
 	}
-	if resp["count"] != float64(1) || resp["skipped"] != float64(4) || resp["alreadyDone"] != float64(2) {
+	if resp["count"] != float64(2) || resp["skipped"] != float64(3) || resp["alreadyDone"] != float64(1) || resp["removed"] != float64(3) {
 		t.Fatalf("create dedup counts: %v", resp)
 	}
-	// ondisk 新建为已完成记录；c 只建一个
-	ondiskDone, cCount := 0, 0
+	ondiskQueued, cCount := 0, 0
 	for _, tk := range a.tasks {
-		if tk.Path == "9.4/ondisk.mp4" && tk.Status == "completed" && tk.ID != "old-failed-ondisk" {
-			ondiskDone++
+		if tk.Path == "9.4/ondisk.mp4" && tk.Status == "queued" && tk.ID == "reuse-ondisk" {
+			ondiskQueued++
 		}
 		if tk.Path == "9.4/c.mp4" {
 			cCount++
 		}
 	}
-	if ondiskDone != 1 || cCount != 1 {
-		t.Fatalf("ondiskDone=%d cCount=%d tasks=%+v", ondiskDone, cCount, a.tasks)
+	if ondiskQueued != 1 || cCount != 1 {
+		t.Fatalf("ondiskQueued=%d cCount=%d tasks=%+v", ondiskQueued, cCount, a.tasks)
 	}
-	// 批量重试的三个失败项都有对应的排队或已完成记录，不新增重复历史。
+	// 同一提交已清理对应的三条重复失败记录，随后重试旧 ID 不会重复处理。
 	rec = httptest.NewRecorder()
 	a.handleBatchTasks(rec, httptest.NewRequest("POST", "/api/tasks/batch",
 		strings.NewReader(`{"action":"retry","ids":["old-failed-dup-done","old-failed-ondisk","old-failed-dup-queued"]}`)))
@@ -921,7 +927,7 @@ func TestDownloadDedup(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
-	if resp["count"] != float64(0) || resp["skipped"] != float64(3) || resp["alreadyDone"] != float64(0) || resp["removed"] != float64(3) {
+	if resp["count"] != float64(0) || resp["skipped"] != float64(0) || resp["alreadyDone"] != float64(0) || resp["removed"] != float64(0) {
 		t.Fatalf("batch dedup counts: %v", resp)
 	}
 	byID := map[string]*Task{}

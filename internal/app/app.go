@@ -118,6 +118,7 @@ func New(dataDir string) (*App, error) {
 		t.Speed, t.Note = 0, ""
 		a.tasks = append(a.tasks, &t)
 	}
+	a.targetsLocked().isolateLegacyParts()
 	return a, nil
 }
 
@@ -180,17 +181,22 @@ func (a *App) saveTasks() error {
 	a.saveMu.Lock()
 	defer a.saveMu.Unlock()
 	a.mu.Lock()
-	disk := make([]taskDisk, 0, len(a.tasks))
-	for _, t := range a.tasks {
-		disk = append(disk, taskDisk{Task: *t, ShareID: t.ShareID, FileID: t.FileID,
-			PassToken: t.PassToken, PassCode: t.PassCode})
-	}
+	disk := taskSnapshot(a.tasks)
 	a.mu.Unlock()
 	if err := writeJSONFile(filepath.Join(a.dataDir, "tasks.json"), disk); err != nil {
 		log.Printf("保存下载任务失败: %v", err)
 		return err
 	}
 	return nil
+}
+
+func taskSnapshot(tasks []*Task) []taskDisk {
+	disk := make([]taskDisk, 0, len(tasks))
+	for _, t := range tasks {
+		disk = append(disk, taskDisk{Task: *t, ShareID: t.ShareID, FileID: t.FileID,
+			PassToken: t.PassToken, PassCode: t.PassCode})
+	}
+	return disk
 }
 
 // 内存队列已更新，保存失败也要继续调度，同时告知调用方重启后可能恢复旧记录。
@@ -761,23 +767,34 @@ func (a *App) handleParse(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
 	defer cancel()
-	c := newPikClient(a.httpClient(), a.device)
+	client := a.httpClient()
+	defer client.CloseIdleConnections()
+	c := newPikClient(client, a.device)
 	passToken, err := c.passToken(ctx, shareID, passCode)
 	if err != nil {
 		writeErr(w, 502, err)
 		return
 	}
-	var items []parseItem
+	items := make([]parseItem, 0)
+	visiting := make(map[string]bool)
 	var walk func(parent, prefix string, depth int) error
 	walk = func(parent, prefix string, depth int) error {
-		if depth > 8 || len(items) > 2000 {
-			return nil
+		if depth > maxShareDepth {
+			return fmt.Errorf("分享目录超过 %d 层，未完成解析，请分批粘贴子目录链接", maxShareDepth)
 		}
+		if visiting[parent] {
+			return errors.New("分享目录存在循环，未完成解析，请检查子目录链接")
+		}
+		visiting[parent] = true
+		defer delete(visiting, parent)
 		files, err := c.listDir(ctx, shareID, parent, passToken)
 		if err != nil {
 			return err
 		}
 		for _, f := range files {
+			if len(items) >= maxShareEntries {
+				return errLargeShare
+			}
 			p := f.Name
 			if prefix != "" {
 				p = prefix + "/" + f.Name
@@ -818,63 +835,54 @@ func (a *App) handleParse(w http.ResponseWriter, r *http.Request) {
 		}
 		return nil
 	}
-	if err := walk(parentID, "", 0); err != nil {
+	err = walk(parentID, "", 0)
+	if ctx.Err() != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			writeErr(w, http.StatusGatewayTimeout, errors.New("分享解析超时，请分批粘贴子目录链接"))
+		}
+		return
+	}
+	if err != nil {
 		writeErr(w, 502, err)
 		return
 	}
-	// 带提取码解析成功：回填同分享/同路径旧任务，旧任务批量重试即可用
-	backfilled := a.backfillPassCode(shareID, passCode, passToken, items)
+	backfilled := a.backfillPassCode(shareID, parentID, passCode, passToken, items)
 	cfg := a.settings()
 	writeJSON(w, map[string]any{"shareId": shareID, "passToken": passToken, "passCode": passCode, "items": items,
 		"backfilled": backfilled,
 		"hasAccount": cfg.Account != "" && cfg.PasswordEnc != ""})
 }
 
-// backfillPassCode 解析带提取码的分享成功后，把提取码（及新 passToken）
-// 回填到同分享/同路径的旧任务。0.1.9 前建的任务没存提取码，重试时
-// recoverTaskIDs/resolveLink 只能报「分享需要提取码」；用户重新粘贴带码
-// 链接解析一次，旧任务就该自动补上，批量重试直接能用，不必重新勾选
-// 下载（那会建重复任务）。匹配规则：
-//   - 同分享：任务 ShareID 或 Source 原链接的 share_id 与本次一致；
-//   - 同路径：任务相对 Path 与本次解析文件一致且大小一致（大小为 0 时
-//     只看路径），但任务已有明确的其他分享身份时不按路径误配。
-//
-// 已完成/下载中的任务不动；命中后清掉旧的提取码错误文案并落盘。
-func (a *App) backfillPassCode(shareID, passCode, passToken string, items []parseItem) int {
+// 提取码属于分享。只有同一解析根目录内的唯一完整路径才可补缺失的
+// 文件 ID，绝不改写已有 ID，也不按文件名给无来源任务推测分享。
+func (a *App) backfillPassCode(shareID, parentID, passCode, passToken string, items []parseItem) int {
 	if passCode == "" || shareID == "" {
 		return 0
 	}
 	byPath := map[string]parseItem{}
 	for _, it := range items {
-		if !it.IsFolder {
+		if it.IsFolder {
+			continue
+		}
+		if _, exists := byPath[it.Path]; exists {
+			byPath[it.Path] = parseItem{}
+		} else {
 			byPath[it.Path] = it
 		}
 	}
 	n := 0
 	a.mu.Lock()
 	for _, t := range a.tasks {
-		if t.Status == "completed" || t.Status == "downloading" || a.cancels[t.ID] != nil {
+		if t.Status == "completed" || t.Status == "downloading" || a.cancels[t.ID] != nil || t.shareKey() != shareID {
 			continue
 		}
-		sameShare := t.ShareID == shareID
-		otherShare := t.ShareID != "" && t.ShareID != shareID
-		if t.Source != "" {
-			if sid, _, _, err := parseShareURL(t.Source); err == nil && sid != "" {
-				if sid == shareID {
-					sameShare = true
-				} else {
-					otherShare = true
-				}
-			}
+		sid, parent, _, _ := parseShareURL(t.Source)
+		if sid != "" && sid != shareID {
+			continue
 		}
-		item, pathMatch := byPath[t.Path]
-		if pathMatch && t.sourceSize() > 0 && item.Size > 0 && t.sourceSize() != item.Size {
-			pathMatch = false
-		}
-		if otherShare && !sameShare {
-			pathMatch = false // 已知是别的分享，不按同名路径误配提取码
-		}
-		if !sameShare && !pathMatch {
+		item := byPath[t.Path]
+		if t.FileID == "" && (sid != shareID || parent != parentID || item.ID == "" ||
+			(t.sourceSize() > 0 && t.sourceSize() != item.Size)) {
 			continue
 		}
 		changed := false
@@ -886,7 +894,7 @@ func (a *App) backfillPassCode(shareID, passCode, passToken string, items []pars
 			t.ShareID = shareID
 			changed = true
 		}
-		if pathMatch && t.FileID != item.ID {
+		if t.FileID == "" {
 			t.FileID = item.ID
 			changed = true
 		}
@@ -909,12 +917,7 @@ func (a *App) backfillPassCode(shareID, passCode, passToken string, items []pars
 	return n
 }
 
-// ---- 下载去重 ----
-// 同一保存目标（保存目录+相对路径）+同大小只下一次：新建时已有
-// 下载中/排队/已暂停/已完成任务则跳过；目标文件已存在且大小一致
-// 直接标完成不重下。重试时仅清理有另一条可靠记录的重复失败项。
-// 转码版完成任务的 Size 已更新为转码实际大小，与原画大小不同，
-// 同目标且任一为转码版时也视为同一文件，避免重复下载。
+// 路径只用于限定同名候选和串行写入，不能证明文件的来源相同。
 func taskTargetPath(saveDir, rel string) (string, bool) {
 	norm, err := normalizeDir(saveDir)
 	if err != nil || strings.TrimSpace(rel) == "" {
@@ -954,7 +957,7 @@ func (idx targetIndex) duplicate(t *Task, statuses ...string) *Task {
 		if x == t || !slices.Contains(statuses, x.Status) {
 			continue
 		}
-		if !sameFileSize(t, x) {
+		if !sameRetrySource(t, x) {
 			continue
 		}
 		// 文件被移走或截断后，历史记录不应阻止重新下载。
@@ -992,24 +995,48 @@ func markTaskCompletedLocked(t *Task) {
 	}
 }
 
-// 相同的保存路径和大小可以用来避免并发写入，但自动删除还需排除
-// 来源冲突。旧版转码记录可能没有原始大小，此时还必须能确认文件身份。
-func sameRetrySource(t, other *Task) bool {
-	shareID := func(x *Task) string {
-		if x.ShareID != "" || x.Source == "" {
-			return x.ShareID
-		}
-		id, _, _, _ := parseShareURL(x.Source)
-		return id
+// 优先使用持久化的分享 ID。旧记录只有原链接时从链接读取。
+func (t *Task) shareKey() string {
+	if t.ShareID != "" || t.Source == "" {
+		return t.ShareID
 	}
-	a, b := shareID(t), shareID(other)
-	if (a != "" && b != "" && a != b) || (t.FileID != "" && other.FileID != "" && t.FileID != other.FileID) {
+	id, _, _, _ := parseShareURL(t.Source)
+	return id
+}
+
+func (t *Task) identified() bool {
+	return t.FileID != "" && t.shareKey() != ""
+}
+
+// 有来源信息就必须核对身份。不能用旧的无来源记录覆盖可恢复的任务。
+func sameRetrySource(t, other *Task) bool {
+	x, y := t.sourceSize(), other.sourceSize()
+	if x > 0 && y > 0 && x != y {
 		return false
 	}
-	if x, y := t.sourceSize(), other.sourceSize(); x > 0 && y > 0 {
-		return x == y
+	share := t.shareKey()
+	return share != "" && share == other.shareKey() && t.FileID != "" && t.FileID == other.FileID
+}
+
+func (t *Task) sharePassCode() string {
+	if t.PassCode != "" || t.Source == "" {
+		return t.PassCode
 	}
-	return a != "" && a == b && t.FileID != "" && t.FileID == other.FileID
+	if id, _, code, err := parseShareURL(t.Source); err == nil && id == t.shareKey() {
+		return code
+	}
+	return ""
+}
+
+// 调用前已核实文件身份。不要清掉唯一带有可用提取码或令牌的失败记录。
+func canDropFailure(failed, keep *Task) bool {
+	if keep.Status == "completed" {
+		return true
+	}
+	if keep.sharePassCode() != "" {
+		return true
+	}
+	return failed.sharePassCode() == "" && (failed.PassToken == "" || keep.PassToken == failed.PassToken)
 }
 
 // 调用方持 a.mu。返回 removed 时只从任务列表移除当前失败记录，
@@ -1019,22 +1046,28 @@ func (idx targetIndex) dedupOnRetryLocked(t *Task) string {
 	if dup == nil {
 		dup = idx.duplicate(t, "downloading", "queued")
 	}
-	if dup != nil && t.Status == "failed" {
-		if sameRetrySource(t, dup) {
-			return "removed"
+	if dup == nil && !t.identified() {
+		// 身份不完整且同名任务正在写入，保留记录等待核对，不占用其断点。
+		target, _ := taskTargetPath(t.SaveDir, t.Path)
+		for _, other := range idx[target] {
+			if other == t || (other.Status != "downloading" && other.Status != "queued") {
+				continue
+			}
+			x, y := t.sourceSize(), other.sourceSize()
+			if x == 0 || y == 0 || x == y {
+				return "skipped"
+			}
 		}
-		return "skipped"
+	}
+	if dup != nil && t.Status == "failed" {
+		if !canDropFailure(t, dup) {
+			return "skipped"
+		}
+		return "removed"
 	}
 	if dup != nil && dup.Status == "completed" {
 		t.SavedAs = dup.SavedAs
-		if dup.Size > 0 && (t.Transcoded || dup.Transcoded) {
-			t.Size, t.Transcoded = dup.Size, dup.Transcoded
-		}
-		markTaskCompletedLocked(t)
-		return "completed"
-	}
-	// 磁盘已有文件但没有其他完成记录时，保留这条下载历史。
-	if completeFileOnDisk(t.SaveDir, t.savedPath(), t.Size) {
+		t.SourceSize, t.Size, t.Transcoded = dup.sourceSize(), dup.Size, dup.Transcoded
 		markTaskCompletedLocked(t)
 		return "completed"
 	}
@@ -1042,6 +1075,30 @@ func (idx targetIndex) dedupOnRetryLocked(t *Task) string {
 		return "skipped"
 	}
 	return ""
+}
+
+// 沿用已确认的任务 ID、实际下载版本和进度，只有成功保存后才替换失败记录。
+func (t *Task) resubmit(in *Task) *Task {
+	next := *t
+	next.Status, next.Error, next.Note, next.Speed, next.FinishedAt = "queued", "", "", 0, 0
+	next.ShareID = in.shareKey()
+	if in.SourceSize > 0 {
+		next.SourceSize = in.SourceSize
+		if !next.Transcoded {
+			next.Size = in.SourceSize
+		}
+	}
+	if in.Source != "" {
+		next.Source = in.Source
+	}
+	if in.PassToken != "" {
+		next.PassToken = in.PassToken
+	}
+	next.PassCode = in.sharePassCode()
+	if next.PassCode == "" {
+		next.PassCode = t.sharePassCode()
+	}
+	return &next
 }
 
 func (a *App) handleCreateTasks(w http.ResponseWriter, r *http.Request) {
@@ -1071,10 +1128,14 @@ func (a *App) handleCreateTasks(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, fmt.Errorf("未勾选文件"))
 		return
 	}
+	// 与 saveTasks 保持相同锁顺序，先原子写入完整快照，再发布给调度器。
 	created, skipped, alreadyDone := 0, 0, 0
+	a.saveMu.Lock()
 	a.mu.Lock()
 	idx := a.targetsLocked()
 	var added []*Task
+	reused := make(map[*Task]*Task)
+	removed := make(map[*Task]bool)
 	for _, it := range in.Items {
 		transcoded := it.Status == "transcoded" || it.Status == "image"
 		t := &Task{
@@ -1084,33 +1145,75 @@ func (a *App) handleCreateTasks(w http.ResponseWriter, r *http.Request) {
 			Source: in.Source, SaveDir: saveDir, CreatedAt: time.Now().Unix(),
 			Transcoded: transcoded,
 		}
-		if dup := idx.duplicate(t, "downloading", "queued", "paused", "completed"); dup != nil {
+		// 同一目标可能已有多个失败副本，优先保留进度最远的一条。
+		var failures []*Task
+		var best *Task
+		if target, ok := taskTargetPath(saveDir, t.Path); ok {
+			for _, x := range idx[target] {
+				if x.Status != "failed" || a.cancels[x.ID] != nil || reused[x] != nil || removed[x] || !sameRetrySource(t, x) {
+					continue
+				}
+				failures = append(failures, x)
+				if best == nil || x.Done > best.Done {
+					best = x
+				}
+			}
+		}
+		keep := idx.duplicate(t, "downloading", "queued", "paused", "completed")
+		if keep != nil {
 			skipped++
-			if dup.Status == "completed" {
+			if keep.Status == "completed" {
 				alreadyDone++
 			}
+		} else if best != nil {
+			keep = best.resubmit(t)
+			idx.isolatePart(keep)
+			reused[best] = keep
+			idx.add(keep)
+			created++
+		} else {
+			// 新任务永不接管已删除记录遗留的公共 .part。
+			t.PrivatePart = true
+			created++
+			added = append(added, t)
+			idx.add(t)
 			continue
 		}
-		// 已完成文件存在且大小一致：直接标完成，不重下
-		if completeFileOnDisk(saveDir, it.Path, it.Size) {
-			markTaskCompletedLocked(t)
-			skipped++
-			alreadyDone++
-		} else {
-			idx.isolatePart(t)
-			created++
+		for _, failed := range failures {
+			if failed.ID != keep.ID && sameRetrySource(failed, keep) && canDropFailure(failed, keep) {
+				removed[failed] = true
+			}
 		}
-		added = append(added, t)
-		idx.add(t)
 	}
-	slices.Reverse(added)
-	a.tasks = append(added, a.tasks...)
+	if len(added)+len(reused)+len(removed) > 0 {
+		slices.Reverse(added)
+		next := make([]*Task, 0, len(added)+len(a.tasks))
+		next = append(next, added...)
+		for _, old := range a.tasks {
+			if removed[old] {
+				continue
+			}
+			if replacement := reused[old]; replacement != nil {
+				old = replacement
+			}
+			next = append(next, old)
+		}
+		err = writeJSONFile(filepath.Join(a.dataDir, "tasks.json"), taskSnapshot(next))
+		if err == nil {
+			a.tasks = next
+		}
+	}
 	a.mu.Unlock()
-	a.saveTasks()
+	a.saveMu.Unlock()
+	if err != nil {
+		log.Printf("保存新建下载任务失败: %v", err)
+		writeErr(w, http.StatusInternalServerError, errors.New("保存任务失败，未加入队列。请检查应用数据目录的空间和权限后重试"))
+		return
+	}
 	if created > 0 {
 		a.schedule()
 	}
-	writeJSON(w, map[string]any{"ok": true, "count": created, "skipped": skipped, "alreadyDone": alreadyDone})
+	writeJSON(w, map[string]any{"ok": true, "count": created, "skipped": skipped, "alreadyDone": alreadyDone, "removed": len(removed)})
 }
 
 // startAll 按请求到达时的状态选择所有暂停和失败任务，与界面勾选无关。
@@ -1258,9 +1361,7 @@ func safeJoin(base, rel string) (string, error) {
 	return target, nil
 }
 
-// recoverTaskIDs 旧任务 ShareID/FileID 为空时，按 Source 原链接走与首次
-// 解析完全相同的路径（passToken + share/detail 递归）找回子目录文件 ID，
-// 按相对 Path+Size 匹配，匹配不到再按 Name+Size。
+// 沿原分享链接的父目录逐级定位，不猜测其他目录中的同名文件。
 func (a *App) recoverTaskIDs(ctx context.Context, c *pikClient, t *Task) error {
 	if strings.TrimSpace(t.Source) == "" {
 		return fmt.Errorf("任务缺少分享信息且无原链接，请重新解析链接创建任务")
@@ -1269,48 +1370,49 @@ func (a *App) recoverTaskIDs(ctx context.Context, c *pikClient, t *Task) error {
 	if err != nil {
 		return fmt.Errorf("任务原链接无法识别，请重新解析链接创建任务: %w", err)
 	}
-	if passCode == "" {
+	if t.ShareID != "" && t.ShareID != shareID {
+		return errWrongFile
+	}
+	if t.PassCode != "" {
 		passCode = t.PassCode
+	}
+	if t.FileID != "" {
+		// 只有分享 ID 丢失时，原链接足以补齐，不依赖目录名仍然相同。
+		a.mu.Lock()
+		t.ShareID, t.PassCode = shareID, passCode
+		a.mu.Unlock()
+		return nil
 	}
 	passToken, err := c.passToken(ctx, shareID, passCode)
 	if err != nil {
-		if passCode == "" && strings.Contains(err.Error(), "提取码") {
-			return fmt.Errorf("旧任务未保存提取码，无法自动恢复：请到「链接解析」页重新粘贴带提取码的分享链接，解析后重新勾选下载（已下载断点文件保留）")
-		}
 		return err
 	}
 	var found *shareFile
-	var walk func(parent, prefix string, depth int) error
-	walk = func(parent, prefix string, depth int) error {
-		if depth > 8 || found != nil {
-			return nil
-		}
-		files, err := c.listDir(ctx, shareID, parent, passToken)
+	parts := strings.Split(t.Path, "/")
+	for level, name := range parts {
+		files, err := c.listDir(ctx, shareID, parentID, passToken)
 		if err != nil {
 			return err
 		}
+		folder := level < len(parts)-1
+		found = nil
 		for i := range files {
 			f := &files[i]
-			p := f.Name
-			if prefix != "" {
-				p = prefix + "/" + f.Name
+			if f.Name != name || f.isFolder() != folder || f.ID == "" {
+				continue
 			}
-			if f.isFolder() {
-				if err := walk(f.ID, p, depth+1); err != nil {
-					return err
-				}
-			} else if p == t.Path && (t.sourceSize() == 0 || f.sizeInt() == t.sourceSize()) {
-				found = f
-				return nil
+			if !folder && t.sourceSize() > 0 && f.sizeInt() != t.sourceSize() {
+				continue
 			}
+			if found != nil {
+				return fmt.Errorf("分享内路径重复（%s），请重新解析选择文件", t.Path)
+			}
+			found = f
 		}
-		return nil
-	}
-	if err := walk(parentID, "", 0); err != nil {
-		return err
-	}
-	if found == nil {
-		return fmt.Errorf("原分享中未找到该文件（%s），链接内容可能已变化，请重新解析", t.Path)
+		if found == nil {
+			return fmt.Errorf("原分享中未找到该文件（%s），链接内容可能已变化，请重新解析", t.Path)
+		}
+		parentID = found.ID
 	}
 	a.mu.Lock()
 	t.ShareID, t.FileID, t.PassToken, t.PassCode = shareID, found.ID, passToken, passCode
@@ -1336,6 +1438,27 @@ func (a *App) transfer(ctx context.Context, t *Task) error {
 			return "", false, err
 		}
 		link, tr, err := c.resolveLink(ctx, t.ShareID, t.FileID, t.PassToken, t.sourceSize())
+		if errors.Is(err, errSharePassCode) {
+			code := t.sharePassCode()
+			if code == "" {
+				return "", false, errSharePassCode
+			}
+			// 每轮只更新一次，提取码无效时不走账号转存。
+			token, refreshErr := c.passToken(ctx, t.ShareID, code)
+			if refreshErr != nil {
+				return "", false, fmt.Errorf("更新分享凭据失败：%w", refreshErr)
+			}
+			link, tr, err = c.resolveLink(ctx, t.ShareID, t.FileID, token, t.sourceSize())
+			if !errors.Is(err, errSharePassCode) && !errors.Is(err, errWrongFile) {
+				a.mu.Lock()
+				t.PassToken, t.PassCode = token, code
+				a.mu.Unlock()
+				a.saveTasks()
+			}
+		}
+		if errors.Is(err, errSharePassCode) || errors.Is(err, errWrongFile) {
+			return "", false, err
+		}
 		if err != nil && ctx.Err() == nil && cfg.Account != "" && cfg.PasswordEnc != "" {
 			if lerr := c.login(ctx, cfg.Account, a.decrypt(cfg.PasswordEnc)); lerr != nil {
 				return "", false, fmt.Errorf("%v；账号兜底登录失败: %v", err, lerr)
@@ -1347,7 +1470,7 @@ func (a *App) transfer(ctx context.Context, t *Task) error {
 	}
 	link, tr, err := resolve()
 	if err != nil {
-		if t.PassCode == "" && strings.Contains(err.Error(), "提取码") {
+		if t.sharePassCode() == "" && errors.Is(err, errSharePassCode) {
 			return fmt.Errorf("旧任务未保存提取码，请重新解析带提取码的链接后重试，已保留下载断点")
 		}
 		return err
@@ -1360,22 +1483,36 @@ func (a *App) transfer(ctx context.Context, t *Task) error {
 
 type linkResolver func() (string, bool, error)
 
+// 服务端可以只返回所请求区间的前一段，已按 Content-Range 完整收齐时继续同一条直链。
+var errMoreRanges = errors.New("本段下载完成，继续请求后续区间")
+
 func (a *App) download(ctx context.Context, t *Task, link string, resolvers ...linkResolver) error {
 	var resolve linkResolver
 	if len(resolvers) > 0 {
 		resolve = resolvers[0]
 	}
-	// 416/403/410 多为直链过期或 Range 被拒；无数据看门狗断开多为直链/代理挂起。
-	// 两者都自动重新解析拿新直链同断点续传（最多 3 轮），仍不行才失败写真因，
-	// 不直接失败让用户手动重试，更不假死在「下载中」。
-	for attempt := 0; ; attempt++ {
-		err := a.downloadOnce(ctx, t, link, attempt > 0)
+	client := a.httpClient()
+	defer client.CloseIdleConnections()
+	// 只有超过本次下载曾达到的最远位置才重置重试次数。
+	// 拒绝 Range 后反复从头下载同一段的情况仍受重试上限保护。
+	peak, attempt := t.Done, 0
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := a.downloadOnce(ctx, client, t, link, attempt > 0)
 		if err == nil {
 			a.setNote(t, "")
 			return nil
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if t.Done > peak {
+			peak, attempt = t.Done, 0
+		}
+		if errors.Is(err, errMoreRanges) {
+			continue
 		}
 		var re *rangeError
 		var se *stallError
@@ -1403,13 +1540,14 @@ func (a *App) download(ctx context.Context, t *Task, link string, resolvers ...l
 		} else if isRange {
 			reason = fmt.Sprintf("直链失效（HTTP %d）", re.code)
 		}
-		a.setNote(t, fmt.Sprintf("%s，正在换直链重试（第 %d/3 轮）…", reason, attempt+1))
+		attempt++
+		a.setNote(t, fmt.Sprintf("%s，正在换直链重试（第 %d/3 轮）…", reason, attempt))
 		// 退避一下再换链，避免挂起的代理/直链被连环锤；用户暂停/取消立即退出
 		select {
 		case <-ctx.Done():
 			a.setNote(t, "")
 			return ctx.Err()
-		case <-time.After(retryBackoff * time.Duration(attempt+1)):
+		case <-time.After(retryBackoff * time.Duration(attempt)):
 		}
 		if resolve == nil {
 			continue
@@ -1475,7 +1613,7 @@ func (a *App) backupPart(t *Task) error {
 	return nil
 }
 
-func (a *App) downloadOnce(ctx context.Context, t *Task, link string, refreshed bool) error {
+func (a *App) downloadOnce(ctx context.Context, client *http.Client, t *Task, link string, refreshed bool) error {
 	// 旧任务可能存了相对保存目录（vol3/... 少斜杠）：重试时自动规范化+预检，
 	// 授权/可写问题给明确原因，不再 mkdir 相对路径 permission denied。
 	saveDir, err := a.checkSaveDir(t.SaveDir)
@@ -1491,13 +1629,6 @@ func (a *App) downloadOnce(ctx context.Context, t *Task, link string, refreshed 
 	}
 	if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
 		return fmt.Errorf("无法创建下载目录 %s：%v（请确认授权为读写且授权后已重启应用）", filepath.Dir(target), err)
-	}
-	// 已存在完整文件则跳过（转码版大小未知时只认原画大小）
-	if completeFileOnDisk(saveDir, t.savedPath(), t.Size) {
-		a.mu.Lock()
-		t.Done = t.Size
-		a.mu.Unlock()
-		return nil
 	}
 	part := t.partPath(target)
 	var offset int64
@@ -1558,8 +1689,6 @@ func (a *App) downloadOnce(ctx context.Context, t *Task, link string, refreshed 
 	if offset > 0 {
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
 	}
-	client := a.httpClient()
-	defer client.CloseIdleConnections()
 	resp, err := client.Do(req)
 	if err != nil {
 		return stallErr(err)
@@ -1658,6 +1787,9 @@ func (a *App) downloadOnce(ctx context.Context, t *Task, link string, refreshed 
 	if limit > 0 && done != limit {
 		return fmt.Errorf("下载数据不足（已下 %d / 本段应到 %d 字节）: %w", done, limit, io.ErrUnexpectedEOF)
 	}
+	if resp.StatusCode == http.StatusPartialContent && done < total {
+		return errMoreRanges
+	}
 	return a.finalizePart(t, target, part, done, total)
 }
 
@@ -1677,7 +1809,7 @@ func (a *App) finalizePart(t *Task, target, part string, done, expected int64) e
 	}
 	final := target
 	for i := 0; ; i++ {
-		fi, err := os.Lstat(final)
+		_, err := os.Lstat(final)
 		if errors.Is(err, os.ErrNotExist) {
 			if err := os.Rename(part, final); err != nil {
 				return err
@@ -1687,13 +1819,7 @@ func (a *App) finalizePart(t *Task, target, part string, done, expected int64) e
 		if err != nil {
 			return err
 		}
-		if fi.Mode().IsRegular() && fi.Size() == done {
-			if err := os.Remove(part); err != nil {
-				return err
-			}
-			break
-		}
-		// 同名不同大小时保留已有文件，包括旧版生成的副本。
+		// 未知来源的同名文件即使大小一样也不能覆盖或当作本次结果。
 		ext := filepath.Ext(target)
 		tag := t.ID[:min(6, len(t.ID))]
 		if i > 0 {

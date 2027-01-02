@@ -60,10 +60,10 @@ test('开始下载立即反馈，阻止重复提交，失败后保留勾选并�
   assert.match(ui.status.textContent, /保存目录不可用/);
   const second = ui.start();
   assert.deepEqual(ui.requests[1].body, ui.requests[0].body);
-  ui.requests[1].reply({ok: true, count: 209, skipped: 4, alreadyDone: 3});
+  ui.requests[1].reply({ok: true, count: 209, skipped: 4, alreadyDone: 3, removed: 2});
   await second;
   assert.equal(ui.result().page, 'tasks');
-  assert.match(ui.result().message, /209 个.*跳过重复 4 个.*3 个已下载完成/);
+  assert.match(ui.result().message, /209 个.*跳过重复 4 个.*3 个已下载完成.*已清理 2 条重复失败记录/);
 });
 
 test('超时后恢复按钮，提示核对任务，不自动重发', async () => {

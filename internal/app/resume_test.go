@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -42,7 +41,7 @@ func TestInvalidDownloadResponse(t *testing.T) {
 			}))
 			defer server.Close()
 			task := &Task{SaveDir: dir, Path: "test", Size: 6}
-			if err := a.downloadOnce(context.Background(), task, server.URL, false); err == nil {
+			if err := a.downloadOnce(context.Background(), server.Client(), task, server.URL, false); err == nil {
 				t.Fatal("accepted invalid response")
 			}
 			if _, err := os.Stat(target); !os.IsNotExist(err) {
@@ -72,7 +71,7 @@ func TestTranscodedResume(t *testing.T) {
 	}))
 	defer srv.Close()
 	task := &Task{SaveDir: dir, Path: "test", Transcoded: true, SourceSize: 100, Size: 100}
-	if err := a.downloadOnce(context.Background(), task, srv.URL, false); !errors.Is(err, io.ErrUnexpectedEOF) {
+	if err := a.downloadOnce(context.Background(), srv.Client(), task, srv.URL, false); !errors.Is(err, errMoreRanges) {
 		t.Fatalf("incomplete transcoded file: %v", err)
 	}
 	if _, err := os.Stat(target); !os.IsNotExist(err) || task.Size != 6 || task.Done != 5 || task.sourceSize() != 100 {
@@ -171,13 +170,13 @@ func TestFinalizePreservesConflicts(t *testing.T) {
 		}
 	}
 	target := filepath.Join(dir, "v.mp4")
-	task := &Task{ID: "x", SaveDir: dir, Path: "v.mp4"}
+	task := &Task{ID: "x", SaveDir: dir, Path: "v.mp4", ShareID: "share", FileID: "v"}
 	if err := a.finalizePart(task, target, target+".part", 8, 8); err != nil {
 		t.Fatal(err)
 	}
 	task.Status = "completed"
 	a.tasks = []*Task{task}
-	query := &Task{Path: "v.mp4", SaveDir: dir, Size: 8}
+	query := &Task{Path: "v.mp4", SaveDir: dir, Size: 8, ShareID: "share", FileID: "v"}
 	if task.SavedAs != "v (x-1).mp4" || a.targetsLocked().duplicate(query, "completed") != task {
 		t.Fatal("completed copy must participate in deduplication")
 	}
@@ -216,7 +215,7 @@ func TestSameNameSeparateCheckpoints(t *testing.T) {
 		fmt.Fprint(w, "0123456789")
 	}))
 	defer server.Close()
-	if err := a.downloadOnce(context.Background(), other, server.URL, false); err != nil {
+	if err := a.downloadOnce(context.Background(), server.Client(), other, server.URL, false); err != nil {
 		t.Fatal(err)
 	}
 	if b, err := os.ReadFile(target + ".part"); err != nil || string(b) != "first" {

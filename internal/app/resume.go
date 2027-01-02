@@ -12,12 +12,29 @@ func (t *Task) sourceSize() int64 {
 	return t.Size // 旧版原画任务
 }
 
-func sameFileSize(a, b *Task) bool {
-	// 旧版转码记录可能只存有实际大小。两端均有原始大小时优先按原始大小区分。
-	if x, y := a.sourceSize(), b.sourceSize(); x > 0 && y > 0 {
-		return x == y
+// 旧版允许多个来源写同一路径。只要有多种可能的归属，就保留
+// 原文件并隔离所有候选，不让先重试的任务决定断点归属。
+func (idx targetIndex) isolateLegacyParts() {
+	for _, tasks := range idx {
+		var owner *Task
+		for _, t := range tasks {
+			if t.PrivatePart || t.Status == "completed" {
+				continue
+			}
+			if owner == nil && t.identified() {
+				owner = t
+				continue
+			}
+			if owner == nil || !sameRetrySource(t, owner) || t.Transcoded != owner.Transcoded {
+				for _, conflict := range tasks {
+					if !conflict.PrivatePart && conflict.Status != "completed" {
+						conflict.PrivatePart, conflict.Done = true, 0
+					}
+				}
+				break
+			}
+		}
 	}
-	return a.Transcoded || b.Transcoded || (a.Size > 0 && a.Size == b.Size)
 }
 
 func (t *Task) savedPath() string {
@@ -34,8 +51,7 @@ func (t *Task) partPath(target string) string {
 	return target + ".part"
 }
 
-// 串行写入也不能让不同文件共用断点。保留原任务的 .part，
-// 给同名不同大小的新任务分配独立断点，重启和删除另一条记录后沿用。
+// 保留可确认来源和版本的原断点。同名冲突只改变本次重试的断点路径。
 func (idx targetIndex) isolatePart(t *Task) {
 	if t.PrivatePart {
 		return
@@ -45,10 +61,10 @@ func (idx targetIndex) isolatePart(t *Task) {
 		return
 	}
 	for _, other := range idx[target] {
-		if other == t || other.PrivatePart || other.Status == "completed" || sameFileSize(t, other) {
+		if other.ID == t.ID || other.PrivatePart || other.Status == "completed" {
 			continue
 		}
-		if t.Done > 0 && other.Done == 0 && other.Status != "queued" && other.Status != "downloading" {
+		if sameRetrySource(t, other) && t.Transcoded == other.Transcoded {
 			continue
 		}
 		t.PrivatePart, t.Done = true, 0

@@ -71,7 +71,7 @@ function esc(s){return String(s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt
 async function api(p,opt){const r=await fetch(BASE+p,opt);const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||('HTTP '+r.status));return d}
 function nav(){$('#nav').innerHTML=pages.map(p=>'<button class="'+(page===p[0]?'on':'')+'" onclick="go(\''+p[0]+'\')">'+p[1]+'</button>').join('')}
 function go(p,message=''){
- stopThumbs();page=p;taskSig='';startResult=message;nav();
+ cancelParse();stopThumbs();page=p;taskSig='';startResult=message;nav();
  if(p==='tasks'&&message){
   $('#main').innerHTML='<h1>下载任务</h1><div class="card" role="status">'+esc(message)+' · 正在加载任务列表…</div>';
   window.scrollTo(0,0);
@@ -91,9 +91,9 @@ let submitting=null,downloadError='',thumbQueue=null;
 function renderParse(){
  stopThumbs();
  let h='<h1>链接解析</h1><div class="hint">粘贴 PikPak 分享链接，勾选文件直接下载到 NAS。视频免账号免转存；非视频需在设置里配可选账号。列表每行直接显示图片缩略图/视频封面，点缩略图看大图。</div>';
- h+='<div class="card"><div class="row parse-row"><div class="grow url-wrap"><input id="url" placeholder="https://mypikpak.com/s/xxxx" value="'+esc(lastUrl)+'" inputmode="url" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" oninput="onUrlInput(this)" onpaste="onPasteText(event)" onkeydown="if(event.key===\'Enter\')doParse()"></div><button class="btn ghost" id="pasteBtn" onclick="pasteLink()">粘贴</button><div class="pwd-wrap" style="width:130px"><input id="pwd" placeholder="提取码(可选)" value="'+esc(lastPwd)+'" oninput="lastPwd=this.value" onkeydown="if(event.key===\'Enter\')doParse()"></div><button class="btn" id="parseBtn" onclick="doParse()">解析</button></div><div class="phint" id="phint"></div><div class="err" id="perr"></div></div>';
+ h+='<div class="card"><div class="row parse-row"><div class="grow url-wrap"><input id="url" placeholder="https://mypikpak.com/s/xxxx" value="'+esc(lastUrl)+'" inputmode="url" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" oninput="onUrlInput(this)" onpaste="onPasteText(event)" onkeydown="if(event.key===\'Enter\')doParse()"></div><button class="btn ghost" id="pasteBtn" onclick="pasteLink()">粘贴</button><div class="pwd-wrap" style="width:130px"><input id="pwd" placeholder="提取码(可选)" value="'+esc(lastPwd)+'" oninput="onPwdInput(this)" onkeydown="if(event.key===\'Enter\')doParse()"></div><button class="btn" id="parseBtn" onclick="doParse()">解析</button></div><div class="phint" id="phint"></div><div class="err" id="perr"></div></div>';
  if(parsed){
-  if(parsed.backfilled>0)h+='<div class="card" style="border-color:#9fd3a8;background:#f0faf2">已为 '+parsed.backfilled+' 个旧任务回填提取码，可直接到「下载任务」批量重试，无需重新勾选下载。</div>';
+  if(parsed.backfilled>0)h+='<div id="backfilled" class="card" style="border-color:#9fd3a8;background:#f0faf2">已为 '+parsed.backfilled+' 个旧任务回填提取码，可直接到「下载任务」批量重试，无需重新勾选下载。</div>';
   h+='<fieldset class="card" id="fileList"><div class="row"><b>文件列表</b><span class="small">共 '+parsed.items.filter(i=>!i.isFolder).length+' 个文件</span><span class="grow"></span><button class="btn ghost" onclick="selAll(true)">全选可下</button><button class="btn ghost" onclick="selAll(false)">取消全选</button></div>';
   for(const i of parsed.items){
    const dis=i.isFolder||(i.status==='need-account'&&!parsed.hasAccount);
@@ -199,11 +199,29 @@ function extractShareText(text){
  const m=String(text||'').match(/(?:提取码|访问码|密码|pwd|pass_?code)\s*[:：=]?\s*([A-Za-z0-9]{4,8})/i);
  return {url:url,code:m?m[1]:''};
 }
+let inputTimer=null,pendingParse=null;
+function cancelParse(){
+ clearTimeout(inputTimer);
+ if(!pendingParse)return;
+ pendingParse.controller.abort();pendingParse=null;
+ const btn=$('#parseBtn');
+ if(btn){btn.disabled=false;btn.textContent='解析';}
+}
+function clearParseResult(){
+ cancelParse();stopThumbs();closePreview();
+ parsed=null;checked.clear();downloadError='';
+ $('#fileList')?.remove();$('#backfilled')?.remove();
+ const err=$('#perr');if(err)err.textContent='';
+}
+function setShareInput(url,code){
+ if(url!==lastUrl||code!==lastPwd)clearParseResult();
+ lastUrl=url;lastPwd=code;
+ const u=$('#url'),p=$('#pwd');if(u&&u.value!==url)u.value=url;if(p&&p.value!==code)p.value=code;
+}
 function applyShareText(text){
  const ex=extractShareText(text);
  if(!ex.url)return false;
- lastUrl=ex.url;if(ex.code)lastPwd=ex.code;
- const u=$('#url'),p=$('#pwd');if(u)u.value=lastUrl;if(p)p.value=lastPwd;
+ setShareInput(ex.url,ex.code||(ex.url===lastUrl?lastPwd:''));
  return true;
 }
 function showPasteHint(msg){const h=$('#phint');if(h){h.textContent=msg;h.classList.add('show');}}
@@ -216,22 +234,25 @@ function focusForManualPaste(){
  showPasteHint('手机端不允许网页直接读取剪贴板。已定位到链接框：长按输入框，点「粘贴」，粘贴后会自动提取链接和提取码，确认后点「解析」。');
 }
 async function pasteLink(){
- const btn=$('#pasteBtn');btn.disabled=true;btn.textContent='粘贴中…';$('#perr').textContent='';hidePasteHint();
+ const btn=$('#pasteBtn'),url=lastUrl,code=lastPwd;
+ const current=()=>page==='parse'&&btn===$('#pasteBtn')&&url===lastUrl&&code===lastPwd;
+ btn.disabled=true;btn.textContent='粘贴中…';$('#perr').textContent='';hidePasteHint();
  try{
   if(!window.isSecureContext||!navigator.clipboard||!navigator.clipboard.readText)throw new Error('unavailable');
   const text=await navigator.clipboard.readText();
+  if(!current())return;
   if(!text||!text.trim()){
    showPasteHint('剪贴板里暂时没有内容。先复制 PikPak 分享链接，再回来长按链接框粘贴，确认后点「解析」。');
    const u=$('#url');if(u)u.focus();
    return;
   }
   if(applyShareText(text)){highlightParse();return;}
-  lastUrl=text.trim();$('#url').value=lastUrl;
+  setShareInput(text.trim(),'');
   showPasteHint('剪贴板里没识别到 PikPak 分享链接，已填入原文，请确认后点解析。');
  }catch(e){
   // 飞牛手机 App WebView / 非安全上下文读不了剪贴板：不报英文错误，降级长按粘贴
-  focusForManualPaste();
- }finally{const b=$('#pasteBtn');if(b){b.disabled=false;b.textContent='粘贴';}}
+  if(current())focusForManualPaste();
+ }finally{btn.disabled=false;btn.textContent='粘贴';}
 }
 function onPasteText(e){
  const text=(e.clipboardData||window.clipboardData||{}).getData?((e.clipboardData||window.clipboardData).getData('text')||''):'';
@@ -239,11 +260,14 @@ function onPasteText(e){
 }
 // 粘贴后不自动解析：只提取填入链接/提取码并高亮解析按钮，等用户点
 function highlightParse(){const b=$('#parseBtn');if(b){b.classList.remove('ready');void b.offsetWidth;b.classList.add('ready');b.focus({preventScroll:true});}}
-let inputTimer=null;
+function onPwdInput(el){
+ if(lastPwd!==el.value){clearParseResult();lastPwd=el.value;}
+}
 function onUrlInput(el){
- lastUrl=el.value;
+ if(el.value!==lastUrl)setShareInput(el.value,'');
  clearTimeout(inputTimer);
  inputTimer=setTimeout(()=>{
+  if(page!=='parse'||el!==$('#url'))return;
   const ex=extractShareText(el.value);
   if(ex.url&&/mypikpak\.(com|net)\/s\//i.test(ex.url)&&(el.value.trim()!==ex.url||ex.code)){
    if(applyShareText(el.value)){hidePasteHint();highlightParse();}
@@ -251,11 +275,24 @@ function onUrlInput(el){
  },350);
 }
 async function doParse(){
- lastUrl=$('#url').value;lastPwd=$('#pwd').value;
- const btn=$('#parseBtn');btn.classList.remove('ready');btn.disabled=true;btn.textContent='解析中…';$('#perr').textContent='';hidePasteHint();
- try{parsed=await api('api/parse',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:$('#url').value,passCode:$('#pwd').value})});
-  parsed.source=$('#url').value;checked=new Set();downloadError='';renderParse();}
- catch(e){$('#perr').textContent=e.message;btn.disabled=false;btn.textContent='解析';}
+ const btn=$('#parseBtn'),u=$('#url'),p=$('#pwd');
+ if(page!=='parse'||!btn||!u||!p)return;
+ const url=u.value,passCode=p.value;
+ if(pendingParse&&pendingParse.url===url&&pendingParse.passCode===passCode)return;
+ clearParseResult();lastUrl=url;lastPwd=passCode;
+ const request={url,passCode,controller:new AbortController()};
+ pendingParse=request;
+ const current=()=>pendingParse===request&&page==='parse'&&btn===$('#parseBtn')&&$('#url')?.value===url&&$('#pwd')?.value===passCode;
+ btn.classList.remove('ready');btn.disabled=true;btn.textContent='解析中…';hidePasteHint();
+ try{
+  const result=await api('api/parse',{method:'POST',signal:request.controller.signal,headers:{'Content-Type':'application/json'},body:JSON.stringify({url,passCode})});
+  if(!current())return;
+  parsed={...result,source:url};renderParse();
+ }catch(e){
+  if(current()&&$('#perr'))$('#perr').textContent=e.message;
+ }finally{
+  if(pendingParse===request){pendingParse=null;btn.disabled=false;btn.textContent='解析';}
+ }
 }
 function updateDownloadState(){
  const btn=$('#downloadBtn'),status=$('#downloadStatus');
@@ -282,7 +319,8 @@ async function startDl(){
   const items=share.items.filter(i=>checked.has(i.id)).map(({id,name,path,size,status})=>({id,name,path,size,status}));
   const d=await api('api/tasks',{method:'POST',priority:'high',signal:controller.signal,headers:{'Content-Type':'application/json'},body:JSON.stringify({shareId:share.shareId,passToken:share.passToken,passCode:share.passCode||'',source:share.source,items})});
   if(!d.ok)throw new Error('未收到有效回执，请先到下载任务页核对');
-  const result='已加入队列 '+(d.count||0)+' 个'+(d.skipped?'，跳过重复 '+d.skipped+' 个'+(d.alreadyDone?'（其中 '+d.alreadyDone+' 个已下载完成）':''):'');
+  const result='已加入队列 '+(d.count||0)+' 个'+(d.skipped?'，跳过重复 '+d.skipped+' 个'+(d.alreadyDone?'（其中 '+d.alreadyDone+' 个已下载完成）':''):'')
+   +(d.removed?'，已清理 '+d.removed+' 条重复失败记录':'');
   if(share===parsed&&(page==='parse'||page==='tasks'))go('tasks',result);
  }catch(e){
   if(share===parsed){
@@ -440,29 +478,33 @@ function renderSettings(){
  +'<div class="row" style="margin-top:16px"><button class="btn" onclick="saveSet()">保存设置</button><span class="small" id="smsg"></span></div></div><div id="dirModal"></div>';
 }
 // 目录弹窗选择（与 TG搬运工一致）：已授权目录内浏览、上级、新建文件夹、选定当前目录
-let dirCur='',dirParent='';
+let dirCur='',dirParent='',dirRequest=0;
 async function openDirPicker(){await loadDir('');}
 async function loadDir(path){
+ const modal=$('#dirModal'),request=++dirRequest;
+ if(!modal)return;
+ const current=()=>request===dirRequest&&modal===$('#dirModal');
  let d;
  try{d=await api('api/dirs'+(path?'?path='+encodeURIComponent(path):''));}
- catch(e){alert(e.message);return;}
+ catch(e){if(current())alert(e.message);return;}
+ if(!current())return;
  dirCur=d.path||'';dirParent=d.parent||'';
  let h='<div class="modal-mask" onclick="if(event.target===this)closeDirPicker()"><div class="modal">'
   +'<div class="modal-head"><b>选择保存目录</b><div class="small" style="margin-top:6px;overflow-wrap:anywhere">当前：'+esc(dirCur||'已授权目录')+(dirCur?' · '+(d.writable?'可写':'不可写'):'')+'</div>'
   +(d.hint?'<div class="err" style="margin-top:8px">'+esc(d.hint)+'</div>':'')+'</div><div class="modal-body">';
- if(dirParent||dirCur)h+='<div class="dir-row"><div class="grow">⬆ 上级目录</div><button class="btn ghost" onclick="loadDir(decodeURIComponent(\''+encodeURIComponent(dirParent)+'\'))">打开</button></div>';
+ if(dirParent||dirCur)h+='<div class="dir-row"><div class="grow">⬆ 上级目录</div><button class="btn ghost" data-path="'+esc(dirParent)+'" onclick="loadDir(this.dataset.path)">打开</button></div>';
  if(!(d.dirs||[]).length&&!d.hint)h+='<div class="small" style="padding:14px 2px">没有子文件夹，可新建文件夹或直接选定当前目录。</div>';
  for(const dir of (d.dirs||[])){
   h+='<div class="dir-row"><div class="grow">📁 '+esc(dir.name)+'<div class="small">'+esc(dir.path)+' · '+(dir.writable?'可写':'不可写')+'</div></div>'
-   +'<button class="btn ghost" onclick="loadDir(decodeURIComponent(\''+encodeURIComponent(dir.path)+'\'))">打开</button>'
-   +'<button class="btn" '+(dir.writable?'':'disabled')+' onclick="chooseDir(decodeURIComponent(\''+encodeURIComponent(dir.path)+'\'))">选择</button></div>';
+   +'<button class="btn ghost" data-path="'+esc(dir.path)+'" onclick="loadDir(this.dataset.path)">打开</button>'
+   +'<button class="btn" '+(dir.writable?'':'disabled')+' data-path="'+esc(dir.path)+'" onclick="chooseDir(this.dataset.path)">选择</button></div>';
  }
  h+='</div><div class="modal-foot">'
-  +(dirCur?'<button class="btn ghost" onclick="newFolder()">新建文件夹</button><button class="btn" '+(d.writable?'':'disabled')+' onclick="chooseDir(decodeURIComponent(\''+encodeURIComponent(dirCur)+'\'))">选定当前目录</button>':'')
+  +(dirCur?'<button class="btn ghost" onclick="newFolder()">新建文件夹</button><button class="btn" '+(d.writable?'':'disabled')+' data-path="'+esc(dirCur)+'" onclick="chooseDir(this.dataset.path)">选定当前目录</button>':'')
   +'<button class="btn ghost" onclick="closeDirPicker()">取消</button></div></div></div>';
- $('#dirModal').innerHTML=h;
+ modal.innerHTML=h;
 }
-function closeDirPicker(){const m=$('#dirModal');if(m)m.innerHTML='';}
+function closeDirPicker(){dirRequest++;const m=$('#dirModal');if(m)m.innerHTML='';}
 function chooseDir(path){$('#saveDir').value=path;closeDirPicker();$('#smsg').textContent='已选择，点保存设置生效';}
 async function newFolder(){
  const name=prompt('新文件夹名');if(!name)return;

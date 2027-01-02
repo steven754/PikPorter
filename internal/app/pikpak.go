@@ -6,6 +6,7 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -161,11 +162,15 @@ func (c *pikClient) do(ctx context.Context, method, rawurl string, body any, out
 		data, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 		resp.Body.Close()
 		var e struct {
-			ErrorCode int64  `json:"error_code"`
-			Error     string `json:"error"`
-			ErrorDesc string `json:"error_description"`
+			ShareStatus string `json:"share_status"`
+			ErrorCode   int64  `json:"error_code"`
+			Error       string `json:"error"`
+			ErrorDesc   string `json:"error_description"`
 		}
 		_ = json.Unmarshal(data, &e)
+		if _, share := out.(*shareResp); share && (passCodeRejected(e.ShareStatus) || passCodeRejected(e.Error)) {
+			return errSharePassCode
+		}
 		if e.ErrorCode == 9 { // captcha 失效：按当前 action 刷新后重试
 			if attempt == 2 {
 				return fmt.Errorf("captcha token 反复失效（%s，error_code 9: %s %s）", action, e.Error, e.ErrorDesc)
@@ -285,6 +290,24 @@ func (f shareFile) isVideo() bool {
 	return false
 }
 
+var errSharePassCode = errors.New("分享凭据失效或提取码错误，请重新解析带提取码的分享链接")
+var errWrongFile = errors.New("分享返回的文件与任务不一致，已保留断点，请重新解析")
+
+func passCodeRejected(status string) bool {
+	switch strings.ToUpper(status) {
+	case "PASS_CODE_EMPTY", "PASS_CODE_ERROR", "PASS_CODE_TOKEN_EXPIRED", "PASS_CODE_TOKEN_INVALID":
+		return true
+	}
+	return false
+}
+
+const (
+	maxShareEntries = 20000
+	maxShareDepth   = 64
+)
+
+var errLargeShare = fmt.Errorf("分享超过 %d 项，未完成解析，请分批粘贴子目录链接", maxShareEntries)
+
 type shareResp struct {
 	ShareStatus   string      `json:"share_status"`
 	Files         []shareFile `json:"files"`
@@ -308,11 +331,15 @@ func (c *pikClient) passToken(ctx context.Context, shareID, passCode string) (st
 	if out.ShareStatus == "PROHIBITED" {
 		return "", fmt.Errorf("分享被 PikPak 屏蔽（PROHIBITED），多为出口 IP 被封，请在设置里配置代理后重试")
 	}
+	if out.PassCodeToken == "" {
+		return "", errSharePassCode
+	}
 	return out.PassCodeToken, nil
 }
 
 func (c *pikClient) listDir(ctx context.Context, shareID, parentID, passToken string) ([]shareFile, error) {
 	var all []shareFile
+	seen := make(map[string]bool)
 	page := ""
 	for {
 		q := url.Values{
@@ -330,17 +357,21 @@ func (c *pikClient) listDir(ctx context.Context, shareID, parentID, passToken st
 		if out.ShareStatus == "PROHIBITED" {
 			return nil, fmt.Errorf("分享被 PikPak 屏蔽（PROHIBITED），请配置代理后重试")
 		}
-		if out.ShareStatus == "PASS_CODE_EMPTY" || out.ShareStatus == "PASS_CODE_ERROR" {
-			return nil, fmt.Errorf("分享需要提取码或提取码错误，请填写提取码后重试")
-		}
 		if out.ShareStatus != "" && out.ShareStatus != "OK" && len(out.Files) == 0 {
 			return nil, fmt.Errorf("分享状态异常: %s（链接可能失效或需要提取码）", out.ShareStatus)
+		}
+		if len(all)+len(out.Files) > maxShareEntries {
+			return nil, errLargeShare
 		}
 		all = append(all, out.Files...)
 		if out.NextPageToken == "" {
 			return all, nil
 		}
 		page = out.NextPageToken
+		if seen[page] {
+			return nil, errors.New("分享目录分页重复，未完成解析，请重新解析或使用子目录链接")
+		}
+		seen[page] = true
 	}
 }
 
@@ -356,7 +387,13 @@ func (c *pikClient) resolveLink(ctx context.Context, shareID, fileID, passToken 
 	if err := c.do(ctx, "GET", apiHost+"/drive/v1/share/file_info?"+q.Encode(), nil, &out); err != nil {
 		return "", false, err
 	}
+	if out.ShareStatus != "" && out.ShareStatus != "OK" {
+		return "", false, fmt.Errorf("分享状态异常 %s，请检查分享链接", out.ShareStatus)
+	}
 	f := out.FileInfo
+	if f.ID != "" && f.ID != fileID {
+		return "", false, errWrongFile
+	}
 	var origin, trans string
 	for _, m := range f.Medias {
 		if m.Link.URL == "" {

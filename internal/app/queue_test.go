@@ -30,9 +30,12 @@ func TestStartAll(t *testing.T) {
 		a.tasks = append(a.tasks, &Task{ID: status, Status: status, SaveDir: save, Path: status, Size: 10, Done: 3})
 	}
 	a.tasks[0].Error = "old error"
+	a.tasks[3].Path, a.tasks[3].Size = "exists", 3
+	a.tasks[3].ShareID, a.tasks[3].FileID = "share", "exists"
+	a.tasks[1].ShareID, a.tasks[1].FileID = "share", "video"
 	a.tasks = append(a.tasks,
-		&Task{ID: "dup", Status: "paused", SaveDir: save, Path: "./failed", Size: 10, Done: 3},
-		&Task{ID: "disk", Status: "failed", SaveDir: save, Path: "exists", Size: 3},
+		&Task{ID: "dup", Status: "paused", SaveDir: save, Path: "./failed", Size: 10, Done: 3, ShareID: "share", FileID: "video"},
+		&Task{ID: "disk", Status: "paused", SaveDir: save, Path: "exists", Size: 3, ShareID: "share", FileID: "exists"},
 		&Task{ID: "missing", Status: "failed", SaveDir: save, Path: "completed", Size: 10, Done: 3, Error: "old error"},
 	)
 	if err := os.WriteFile(filepath.Join(save, "exists"), []byte("abc"), 0600); err != nil {
@@ -313,10 +316,10 @@ func TestRetryCleanupOnlyPersists(t *testing.T) {
 	if err := os.WriteFile(part, []byte("part"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	live := &Task{ID: "live", Path: "a", SaveDir: save, Size: 10, Done: 4, Status: "downloading"}
+	live := &Task{ID: "live", Path: "a", SaveDir: save, Size: 10, Done: 4, Status: "downloading", ShareID: "share", FileID: "a"}
 	a.tasks = []*Task{live}
 	for _, id := range []string{"batch", "single", "unselected"} {
-		a.tasks = append(a.tasks, &Task{ID: id, Path: "./a", SaveDir: save, Size: 10, Status: "failed"})
+		a.tasks = append(a.tasks, &Task{ID: id, Path: "./a", SaveDir: save, Size: 10, Status: "failed", ShareID: "share", FileID: "a"})
 	}
 	a.saveTasks()
 	r := taskRequest(a, "POST", "/batch", `{"action":"retry","ids":["batch","batch"]}`)
@@ -365,7 +368,11 @@ func TestRetryKeepsUnconfirmedDuplicates(t *testing.T) {
 	if r.Code != 200 || !strings.Contains(r.Body.String(), `"removed":1`) || len(a.tasks) != 8 {
 		t.Fatal(r.Body)
 	}
-	for i, status := range []string{"queued", "failed", "failed", "failed", "paused", "cancelled", "queued", "queued"} {
+	// 已知属于其他文件的冲突项可以独立入队，来源不明的记录留待核对。
+	if !a.tasks[1].PrivatePart || !a.tasks[2].PrivatePart {
+		t.Fatal("different sources must not reuse the active checkpoint")
+	}
+	for i, status := range []string{"queued", "queued", "queued", "failed", "paused", "cancelled", "queued", "queued"} {
 		if a.tasks[i].Status != status {
 			t.Fatalf("task %s: %s, want %s", a.tasks[i].ID, a.tasks[i].Status, status)
 		}
@@ -384,7 +391,7 @@ func TestRetryCleanupReportsSaveFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, status := range []string{"queued", "failed"} {
-		a.tasks = append(a.tasks, &Task{ID: status, Status: status, SaveDir: save, Path: "clip", Size: 16})
+		a.tasks = append(a.tasks, &Task{ID: status, Status: status, SaveDir: save, Path: "clip", Size: 16, ShareID: "share", FileID: "clip"})
 	}
 	r := taskRequest(a, "POST", "/batch", `{"action":"startAll"}`)
 	if r.Code != http.StatusInternalServerError || !strings.Contains(r.Body.String(), "未能保存") {
