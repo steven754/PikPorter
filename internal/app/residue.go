@@ -184,7 +184,9 @@ func (a *App) scanResidue(w http.ResponseWriter, r *http.Request) {
 				return fs.SkipDir
 			}
 			if appData != nil {
-				fi, err := d.Info()
+				// 不能用 d.Info()：os.Root 嵌套打开后 root.FS() 的 Info 路径拼接有误，
+				// 保存目录在授权目录下时会对每个文件报不存在。直接经 root 句柄 Lstat。
+				fi, err := root.Lstat(rel)
 				if err != nil {
 					scan.Unreadable++
 					return fs.SkipDir
@@ -203,7 +205,7 @@ func (a *App) scanResidue(w http.ResponseWriter, r *http.Request) {
 			scan.Protected++
 			return nil
 		}
-		fi, err := d.Info()
+		fi, err := root.Lstat(rel)
 		if err != nil {
 			scan.Unreadable++
 			return nil
